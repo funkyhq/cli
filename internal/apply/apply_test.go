@@ -30,6 +30,8 @@ type fakeAPI struct {
 
 	skills        []funky.Skill
 	skillRequests []string
+	// createBodies is each agent config create as it was sent.
+	createBodies []string
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +73,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if !f.skillsExist(w, body) {
+			return
+		}
+		f.createBodies = append(f.createBodies, string(raw))
+		// As the real API does: a config always has skills, if none.
+		if _, ok := body["skills"]; !ok {
+			body["skills"] = []any{}
+		}
 		body["id"] = fmt.Sprintf("ac_%d", len(f.configs)+1)
 		body["version"] = 1
 		f.configs = append(f.configs, body)
@@ -87,6 +97,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, `{"type":"error","error":{"type":"conflict_error","message":"stale version"}}`)
 				return
 			}
+			if !f.skillsExist(w, body) {
+				return
+			}
 			f.updates = append(f.updates, body)
 			for k, v := range body {
 				if k != "version" {
@@ -101,6 +114,25 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(404)
 	}
+}
+
+// skillsExist answers 400, as the real API does, when body names a
+// skill that is not there.
+func (f *fakeAPI) skillsExist(w http.ResponseWriter, body map[string]any) bool {
+	refs, _ := body["skills"].([]any)
+	for _, ref := range refs {
+		id, _ := ref.(map[string]any)["skillId"].(string)
+		found := false
+		for _, s := range f.skills {
+			found = found || s.ID == id
+		}
+		if !found {
+			w.WriteHeader(400)
+			fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":"unknown skill: %s"}}`, id)
+			return false
+		}
+	}
+	return true
 }
 
 func setup(t *testing.T, files map[string]string) (*fakeAPI, *funky.Client, string) {
@@ -122,11 +154,16 @@ func run(t *testing.T, client *funky.Client, root string) []Change {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes, err := Plan(context.Background(), client, agents)
+	skillChanges := planSkills(t, client, root)
+	changes, err := Plan(context.Background(), client, agents, skillChanges)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Apply(context.Background(), client, changes); err != nil {
+	skillResults, err := ApplySkills(context.Background(), client, skillChanges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(context.Background(), client, changes, skillResults); err != nil {
 		t.Fatal(err)
 	}
 	return changes
@@ -231,7 +268,7 @@ func TestPlanRejectsAmbiguousName(t *testing.T) {
 	meta := map[string]any{project.NameKey: "researcher"}
 	api.configs = []map[string]any{{"id": "a", "version": 1, "metadata": meta}, {"id": "b", "version": 1, "metadata": meta}}
 	agents, _ := project.LoadAgents(root)
-	_, err := Plan(context.Background(), client, agents)
+	_, err := Plan(context.Background(), client, agents, nil)
 	if err == nil || !strings.Contains(err.Error(), "a, b") {
 		t.Fatalf("err = %v; want both ids named", err)
 	}
@@ -241,12 +278,12 @@ func TestApplySurfacesConflict(t *testing.T) {
 	api, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
 	api.configs = []map[string]any{{"id": "ac_1", "version": 1, "metadata": map[string]any{project.NameKey: "researcher"}}}
 	agents, _ := project.LoadAgents(root)
-	changes, err := Plan(context.Background(), client, agents)
+	changes, err := Plan(context.Background(), client, agents, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	api.configs[0]["version"] = 2 // someone edited it after the plan
-	_, err = Apply(context.Background(), client, changes)
+	_, err = Apply(context.Background(), client, changes, nil)
 	var apiErr *funky.APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != 409 || apiErr.Type != "conflict_error" {
 		t.Fatalf("err = %v; want a 409 conflict_error", err)
@@ -257,7 +294,7 @@ func TestAuthErrorIsReadable(t *testing.T) {
 	_, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
 	client.Auth = funky.StaticToken("wrong")
 	agents, _ := project.LoadAgents(root)
-	_, err := Plan(context.Background(), client, agents)
+	_, err := Plan(context.Background(), client, agents, nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid or missing credential") {
 		t.Fatalf("err = %v", err)
 	}

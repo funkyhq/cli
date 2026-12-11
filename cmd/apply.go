@@ -36,6 +36,10 @@ at its top level. A new folder is uploaded as a new skill, a folder whose
 files changed as the skill's next version, and an unchanged one is not
 uploaded. Removing a folder leaves its skill in place.
 
+An agent file's skills: field lists the folders in skills/ the agent has.
+A task gets the latest version of each when it is created, so changing a
+skill's files does not change the agent configs that use it.
+
 apply shows the plan and asks for confirmation before changing anything.`,
 	Example: `  # agents/researcher.yaml
   inference:
@@ -47,6 +51,7 @@ apply shows the plan and asks for confirmation before changing anything.`,
     type: unrestricted
   packages:
     pip: [pandas]
+  skills: [pr-summary]
 
   # skills/pr-summary/SKILL.md
   ---
@@ -80,7 +85,7 @@ apply shows the plan and asks for confirmation before changing anything.`,
 		if err != nil {
 			return err
 		}
-		changes, err := apply.Plan(ctx, client, agents)
+		changes, err := apply.Plan(ctx, client, agents, skillChanges)
 		if err != nil {
 			return err
 		}
@@ -101,13 +106,14 @@ apply shows the plan and asks for confirmation before changing anything.`,
 			return fmt.Errorf("apply cancelled")
 		}
 
-		// Skills first, then agents. Whatever was done before a failure
-		// is shown before the failure is.
+		// Skills first: an agent config takes a skill by its id, and a
+		// new skill has none until it is uploaded. Whatever was done
+		// before a failure is shown before the failure is.
 		skillResults, err := apply.ApplySkills(ctx, client, skillChanges)
 		done := []section{skillsDone(skillResults)}
 		if err == nil {
 			var results []apply.Result
-			results, err = apply.Apply(ctx, client, changes)
+			results, err = apply.Apply(ctx, client, changes, skillResults)
 			done = append(done, agentsDone(results))
 		}
 		printSections(out, done)

@@ -86,6 +86,11 @@ func TestLoadAgentsErrors(t *testing.T) {
 		"empty file":       {map[string]string{"a.yaml": ""}, "empty"},
 		"duplicate name":   {map[string]string{"a.yaml": "name: x\n" + minimal, "b.yaml": "name: x\n" + minimal}, "already used"},
 		"reserved key":     {map[string]string{"a.yaml": minimal + "metadata: {funky.dev/name: y}\n"}, NameKey},
+		"skill not a name": {map[string]string{"a.yaml": minimal + "skills: [skills/report]\n"}, `"skills/report" is not a skill's name`},
+		"skill too long":   {map[string]string{"a.yaml": minimal + "skills: [" + strings.Repeat("a", 65) + "]\n"}, "is not a skill's name"},
+		"skill twice":      {map[string]string{"a.yaml": minimal + "skills: [report, audit, report]\n"}, `"report" is listed twice`},
+		"skill by id":      {map[string]string{"a.yaml": minimal + "skills: [{skillId: abc}]\n"}, "cannot unmarshal !!map into string"},
+		"skills not list":  {map[string]string{"a.yaml": minimal + "skills: report\n"}, "cannot unmarshal !!str"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -99,5 +104,27 @@ func TestLoadAgentsErrors(t *testing.T) {
 				t.Fatalf("err = %v; want it to mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadAgentsSkills(t *testing.T) {
+	root := t.TempDir()
+	Init(root)
+	writeAgent(t, root, "a.yaml", minimal+"skills: [pr-summary, audit]\n")
+	writeAgent(t, root, "b.yaml", minimal)
+
+	agents, err := LoadAgents(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(agents[0].Skills, ","); got != "pr-summary,audit" {
+		t.Errorf("skills = %s; want them as written, pr-summary,audit", got)
+	}
+	if len(agents[1].Skills) != 0 {
+		t.Errorf("skills = %v; want none", agents[1].Skills)
+	}
+	// The API takes skills by id, which a file does not have.
+	if _, ok := agents[0].Spec()["skills"]; ok {
+		t.Error("Spec carries skills; want them left to apply")
 	}
 }
