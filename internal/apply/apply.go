@@ -1,5 +1,6 @@
-// Package apply reconciles local agent files with the agent configs in
-// Funky: plan compares them, apply creates or updates what differs.
+// Package apply reconciles a project's files with what Funky holds:
+// agent files with agent configs, skill folders with skills. Plan compares
+// them, apply creates or updates what differs.
 package apply
 
 import (
@@ -19,6 +20,9 @@ type API interface {
 	ListAgentConfigs(ctx context.Context) ([]funky.AgentConfig, error)
 	CreateAgentConfig(ctx context.Context, body any) (*funky.AgentConfig, error)
 	UpdateAgentConfig(ctx context.Context, id string, body any) (*funky.AgentConfig, error)
+	ListSkills(ctx context.Context) ([]funky.Skill, error)
+	CreateSkill(ctx context.Context, archive []byte) (*funky.Skill, error)
+	UpdateSkill(ctx context.Context, id string, archive []byte) (*funky.Skill, error)
 }
 
 type Action string
@@ -43,8 +47,12 @@ type Change struct {
 
 // Plan matches each agent to the live config carrying its name and works
 // out what to send. Archived configs are read-only, so they never match:
-// a file whose config was archived plans a fresh create.
+// a file whose config was archived plans a fresh create. A project
+// without agent files asks the API nothing.
 func Plan(ctx context.Context, api API, agents []project.Agent) ([]Change, error) {
+	if len(agents) == 0 {
+		return nil, nil
+	}
 	remotes, err := api.ListAgentConfigs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing agent configs: %w", err)

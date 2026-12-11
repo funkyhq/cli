@@ -1,10 +1,12 @@
 package apply
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,12 +21,15 @@ import (
 
 // fakeAPI is an in-memory /v1/agent-configs with the real API's update
 // semantics: partial replacement, a version bump per update, and 409 on a
-// stale version.
+// stale version. Its /v1/skills is in skills_test.go.
 type fakeAPI struct {
 	mu      sync.Mutex
 	configs []map[string]any
 	updates []map[string]any
 	pageLen int
+
+	skills        []funky.Skill
+	skillRequests []string
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -35,8 +40,13 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"type":"error","error":{"type":"authentication_error","message":"invalid or missing credential"}}`)
 		return
 	}
+	raw, _ := io.ReadAll(r.Body)
+	if strings.HasPrefix(r.URL.Path, "/v1/skills") {
+		f.serveSkills(w, r, raw)
+		return
+	}
 	var body map[string]any
-	json.NewDecoder(r.Body).Decode(&body)
+	json.NewDecoder(bytes.NewReader(raw)).Decode(&body)
 	switch {
 	case r.Method == "GET" && r.URL.Path == "/v1/agent-configs":
 		start := 0
