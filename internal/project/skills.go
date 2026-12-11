@@ -14,6 +14,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -30,6 +33,10 @@ const SkillFile = "SKILL.md"
 var skillNameRE = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 const maxSkillName = 64
+
+// The API's limit on a skill's description. It counts as JavaScript
+// does, in UTF-16 code units.
+const maxSkillDescription = 1024
 
 // Skill is one skills/<name>/ folder, packed the way the API takes it.
 type Skill struct {
@@ -96,7 +103,7 @@ func loadSkill(dir, name string) (Skill, error) {
 	}
 	// The API names a skill from its SKILL.md, and apply finds the skill
 	// a folder manages by that name, so the two must agree.
-	declared, err := skillName(raw)
+	declared, err := readSkillMD(raw)
 	if err != nil {
 		return Skill{}, fmt.Errorf("%s: %w", skillFile, err)
 	}
@@ -115,24 +122,87 @@ func loadSkill(dir, name string) (Skill, error) {
 // first line, ---, and the next line that is ---.
 var frontmatterRE = regexp.MustCompile(`\A---[ \t]*\r?\n((?s:.*?)\r?\n)?---[ \t]*(\r?\n|\z)`)
 
-// skillName is the name a SKILL.md's frontmatter gives. Only the name is
-// read here; the API checks the rest and its messages are passed through.
-func skillName(skillMD []byte) (string, error) {
+// readSkillMD checks a SKILL.md the way the API does on upload, and
+// returns the name it gives. The API refuses a bad upload whatever is
+// checked here; this is so that a bad SKILL.md stops apply before the
+// plan, not halfway through uploading.
+//
+// A file the API takes should not be refused here, so of a value this
+// refuses only what the API is sure to: where the two YAML readers could
+// disagree on what a value is (42, true, 2026-12-10), the API is left to
+// decide. One gap is known. The name has to be read here, so frontmatter
+// this YAML reader cannot parse is an error even where the API's reader
+// can: seen for \/ in a double-quoted string and for a raw control
+// character.
+func readSkillMD(skillMD []byte) (name string, err error) {
+	if !utf8.Valid(skillMD) {
+		return "", errors.New("is not UTF-8 text")
+	}
+	// The API reads the file as text, which drops a byte order mark.
+	skillMD = bytes.TrimPrefix(skillMD, []byte("\uFEFF"))
 	match := frontmatterRE.FindSubmatch(skillMD)
 	if match == nil {
 		return "", errors.New("must start with frontmatter: a --- line, name and description, a --- line")
 	}
 	var front struct {
-		Name any `yaml:"name"`
+		Name        yaml.Node `yaml:"name"`
+		Description yaml.Node `yaml:"description"`
 	}
 	if err := yaml.Unmarshal(match[1], &front); err != nil {
 		return "", fmt.Errorf("frontmatter is not valid YAML: %w", err)
 	}
-	name, ok := front.Name.(string)
-	if !ok || name == "" {
+
+	nameNode := resolved(&front.Name)
+	if isNull(nameNode) {
 		return "", errors.New("frontmatter has no name")
 	}
-	return name, nil
+	if nameNode.Kind != yaml.ScalarNode {
+		return "", errors.New("name must be text")
+	}
+
+	description := resolved(&front.Description)
+	switch {
+	case isNull(description):
+		return "", errors.New("frontmatter has no description")
+	case description.Kind != yaml.ScalarNode:
+		return "", errors.New("description must be text")
+	case description.ShortTag() == "!!str":
+		// A folded or literal YAML block ends in a line break that is
+		// the syntax's, not the author's.
+		text := strings.TrimFunc(description.Value, isJSSpace)
+		if text == "" {
+			return "", errors.New("description must not be blank")
+		}
+		if n := len(utf16.Encode([]rune(text))); n > maxSkillDescription {
+			return "", fmt.Errorf("description is %d characters; at most %d", n, maxSkillDescription)
+		}
+	}
+	return nameNode.Value, nil
+}
+
+// resolved is the node an alias (*anchor) stands for, or n itself.
+func resolved(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.AliasNode && n.Alias != nil {
+		return n.Alias
+	}
+	return n
+}
+
+// isNull reports a field that is missing, or given as nothing (empty, ~
+// or null).
+func isNull(n *yaml.Node) bool {
+	return n.Kind == 0 || (n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null")
+}
+
+// isJSSpace reports what JavaScript's trim removes, which is how the API
+// trims a description: Unicode's space separators, the ASCII controls
+// below, the two Unicode line breaks and the byte order mark.
+func isJSSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', 0x2028, 0x2029, 0xFEFF:
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
 }
 
 // packTime is the modification time every packed file is given. Any
