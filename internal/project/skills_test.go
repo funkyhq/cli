@@ -254,7 +254,50 @@ func TestLoadSkillsErrors(t *testing.T) {
 			setup: func(t *testing.T, root string) {
 				writeSkillFile(t, root, "report/SKILL.md", "---\nname: [report]\n---\n", 0o644)
 			},
-			want: "frontmatter has no name",
+			want: "name must be text",
+		},
+		"SKILL.md is not UTF-8": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription: caf\xe9\n---\n", 0o644)
+			},
+			want: "SKILL.md: is not UTF-8 text",
+		},
+		"no description": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\n---\n", 0o644)
+			},
+			want: "SKILL.md: frontmatter has no description",
+		},
+		"empty description": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription:\n---\n", 0o644)
+			},
+			want: "frontmatter has no description",
+		},
+		"description is not text": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription: [a, b]\n---\n", 0o644)
+			},
+			want: "description must be text",
+		},
+		"blank description": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription: \"  \"\n---\n", 0o644)
+			},
+			want: "description must not be blank",
+		},
+		"description too long": {
+			setup: func(t *testing.T, root string) {
+				long := strings.Repeat("a", 1025)
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription: "+long+"\n---\n", 0o644)
+			},
+			want: "description is 1025 characters; at most 1024",
+		},
+		"description with a bare colon": {
+			setup: func(t *testing.T, root string) {
+				writeSkillFile(t, root, "report/SKILL.md", "---\nname: report\ndescription: Use when: asked\n---\n", 0o644)
+			},
+			want: "not valid YAML",
 		},
 		"name differs from the folder": {
 			setup: func(t *testing.T, root string) {
@@ -300,19 +343,53 @@ func TestLoadSkillsErrors(t *testing.T) {
 	}
 }
 
-// The frontmatter rule is the API's: the same SKILL.md must read the
+// The frontmatter rules are the API's: the same SKILL.md must read the
 // same way on both sides.
-func TestSkillName(t *testing.T) {
-	cases := map[string]string{
-		"---\nname: report\ndescription: d\n---\nbody":         "report",
-		"---\r\nname: report\r\ndescription: d\r\n---\r\nbody": "report",
-		"--- \nname: \"report\"\n---":                          "report",
-		"---\nname: report\n---\n---\nname: other\n---\n":      "report",
+func TestReadSkillMD(t *testing.T) {
+	accepted := map[string]string{
+		"plain":              "---\nname: report\ndescription: d\n---\nbody",
+		"CRLF":               "---\r\nname: report\r\ndescription: d\r\n---\r\nbody",
+		"quoted, no body":    "--- \nname: \"report\"\ndescription: 'd'\n---",
+		"a second --- block": "---\nname: report\ndescription: d\n---\n---\nname: other\n---\n",
+		"folded description": "---\nname: report\ndescription: >\n  Writes the report.\n  Use it weekly.\n---\n",
+		"extra fields":       "---\nname: report\ndescription: d\nlicense: MIT\nmetadata: {a: 1}\n---\n",
+		"1024 characters":    "---\nname: report\ndescription: " + strings.Repeat("a", 1024) + "\n---\n",
+		// Read by the API as text, which drops a byte order mark.
+		"byte order mark": "\uFEFF---\nname: report\ndescription: d\n---\n",
+		"alias":           "---\nname: &n report\ndescription: *n\n---\n",
+		// The API's YAML reader and this one could disagree on what these
+		// are (this one calls the first a date), so the API decides.
+		"date-like description":   "---\nname: report\ndescription: 2026-12-10\n---\n",
+		"number-like description": "---\nname: report\ndescription: 1_000\n---\n",
+		"1024 after the spaces":   "---\nname: report\ndescription: \"  " + strings.Repeat("a", 1024) + "  \"\n---\n",
 	}
-	for doc, want := range cases {
-		got, err := skillName([]byte(doc))
-		if err != nil || got != want {
-			t.Errorf("skillName(%q) = %q, %v; want %q", doc, got, err, want)
+	for name, doc := range accepted {
+		if got, err := readSkillMD([]byte(doc)); err != nil || got != "report" {
+			t.Errorf("%s: readSkillMD = %q, %v; want report", name, got, err)
 		}
+	}
+
+	// The API counts a description as JavaScript does: a character
+	// outside the basic plane, like most emoji, counts twice.
+	emoji := func(n int) []byte {
+		return []byte("---\nname: report\ndescription: " + strings.Repeat("\U0001F600", n) + "\n---\n")
+	}
+	// A folder may be named like a date, and the API reads such a name as text.
+	if got, err := readSkillMD([]byte("---\nname: 2026-12-10\ndescription: d\n---\n")); err != nil || got != "2026-12-10" {
+		t.Errorf("date-like name: readSkillMD = %q, %v; want 2026-12-10", got, err)
+	}
+	// Trimmed as the API trims: a next-line character is not white space
+	// to JavaScript, a no-break space is.
+	if _, err := readSkillMD([]byte("---\nname: report\ndescription: \"\\N\"\n---\n")); err != nil {
+		t.Errorf("next-line description: %v; want it left to the API", err)
+	}
+	if _, err := readSkillMD([]byte("---\nname: report\ndescription: \"\\_\"\n---\n")); err == nil {
+		t.Error("no-break-space description: want it refused as blank")
+	}
+	if _, err := readSkillMD(emoji(512)); err != nil {
+		t.Errorf("512 emoji: %v; want them accepted, as 1024 characters", err)
+	}
+	if _, err := readSkillMD(emoji(513)); err == nil || !strings.Contains(err.Error(), "description is 1026 characters") {
+		t.Errorf("513 emoji: err = %v; want them counted as 1026 characters", err)
 	}
 }
