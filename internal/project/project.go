@@ -40,7 +40,11 @@ type Agent struct {
 	Credentials   []Credential        `yaml:"credentials"`
 	SetupCommands []string            `yaml:"setupCommands"`
 	Resources     *Resources          `yaml:"resources"`
-	Metadata      map[string]any      `yaml:"metadata"`
+	// Skills names the skills the agent has: folders in skills/. It is
+	// not part of Spec, because the API takes skills by id and a folder's
+	// id is known only once apply has looked the skill up or uploaded it.
+	Skills   []string       `yaml:"skills"`
+	Metadata map[string]any `yaml:"metadata"`
 
 	// File is the path the agent was read from.
 	File string `yaml:"-"`
@@ -171,6 +175,16 @@ func (a *Agent) validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required field(s): %s", strings.Join(missing, ", "))
 	}
+	for i, skill := range a.Skills {
+		if len(skill) > maxSkillName || !skillNameRE.MatchString(skill) {
+			return fmt.Errorf("skills: %q is not a skill's name; list the names of folders in %s/", skill, SkillsDir)
+		}
+		for _, earlier := range a.Skills[:i] {
+			if earlier == skill {
+				return fmt.Errorf("skills: %q is listed twice", skill)
+			}
+		}
+	}
 	if _, ok := a.Metadata[NameKey]; ok {
 		return fmt.Errorf("metadata key %q is set by funky from the agent's name; remove it", NameKey)
 	}
@@ -178,8 +192,8 @@ func (a *Agent) validate() error {
 }
 
 // Spec is the agent config body this file describes: every field the API
-// accepts on create, with optional collections defaulted to empty and the
-// name recorded in metadata.
+// accepts on create but skills, with optional collections defaulted to
+// empty and the name recorded in metadata.
 func (a *Agent) Spec() map[string]any {
 	metadata := map[string]any{NameKey: a.Name}
 	for k, v := range a.Metadata {

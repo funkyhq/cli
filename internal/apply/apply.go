@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -41,17 +43,41 @@ type Change struct {
 	Remote *funky.AgentConfig
 	// Fields lists the spec fields that differ, for Update.
 	Fields []string
-	// Body is the request to send; nil for Unchanged.
+	// Body is the request to send, but for skills; nil for Unchanged.
 	Body map[string]any
+	// SendSkills says the request also carries the agent's skills. They
+	// are not in Body, because a skill this apply creates has no id until
+	// it is uploaded: Apply fills them in.
+	SendSkills bool
 }
 
 // Plan matches each agent to the live config carrying its name and works
 // out what to send. Archived configs are read-only, so they never match:
 // a file whose config was archived plans a fresh create. A project
 // without agent files asks the API nothing.
-func Plan(ctx context.Context, api API, agents []project.Agent) ([]Change, error) {
+//
+// skills is the plan for the project's skill folders. An agent's skills
+// are names of those folders, and are sent as the ids of the skills the
+// folders manage, with no version: the agent gets each skill's latest.
+func Plan(ctx context.Context, api API, agents []project.Agent, skills []SkillChange) ([]Change, error) {
 	if len(agents) == 0 {
 		return nil, nil
+	}
+	// A skill the plan creates is in ids with no id yet.
+	ids := map[string]string{}
+	for _, s := range skills {
+		ids[s.Skill.Name] = ""
+		if s.Remote != nil {
+			ids[s.Skill.Name] = s.Remote.ID
+		}
+	}
+	for _, agent := range agents {
+		for _, skill := range agent.Skills {
+			if _, ok := ids[skill]; !ok {
+				return nil, fmt.Errorf("%s: skills: no skill folder %s",
+					agent.File, filepath.Join(project.SkillsDir, skill))
+			}
+		}
 	}
 	remotes, err := api.ListAgentConfigs(ctx)
 	if err != nil {
@@ -73,7 +99,9 @@ func Plan(ctx context.Context, api API, agents []project.Agent) ([]Change, error
 		matches := byName[agent.Name]
 		switch len(matches) {
 		case 0:
-			changes = append(changes, Change{Agent: agent, Action: Create, Body: spec})
+			// No skills, no field: an API from before skills takes the
+			// create as it always did.
+			changes = append(changes, Change{Agent: agent, Action: Create, Body: spec, SendSkills: len(agent.Skills) > 0})
 			continue
 		case 1:
 		default:
@@ -98,6 +126,17 @@ func Plan(ctx context.Context, api API, agents []project.Agent) ([]Change, error
 				fields = append(fields, field)
 			}
 		}
+		// A skill with no id yet cannot be among the config's skills, so
+		// the field differs. A config from before skills has none.
+		wantSkills, known := skillRefs(agent.Skills, ids)
+		liveSkills, ok := live["skills"]
+		if !ok {
+			liveSkills = []any{}
+		}
+		sendSkills := !known || !equalJSON(wantSkills, liveSkills)
+		if sendSkills {
+			fields = append(fields, "skills")
+		}
 		if len(fields) == 0 {
 			changes = append(changes, Change{Agent: agent, Action: Unchanged, Remote: &remote})
 			continue
@@ -106,7 +145,7 @@ func Plan(ctx context.Context, api API, agents []project.Agent) ([]Change, error
 		// Every field sent costs a version, so only changed ones go, pinned
 		// to the version they were compared against.
 		body["version"] = remote.Version
-		changes = append(changes, Change{Agent: agent, Action: Update, Remote: &remote, Fields: fields, Body: body})
+		changes = append(changes, Change{Agent: agent, Action: Update, Remote: &remote, Fields: fields, Body: body, SendSkills: sendSkills})
 	}
 	return changes, nil
 }
@@ -118,17 +157,32 @@ type Result struct {
 }
 
 // Apply sends each change in order and stops at the first failure,
-// returning the results that succeeded before it.
-func Apply(ctx context.Context, api API, changes []Change) ([]Result, error) {
+// returning the results that succeeded before it. skills is what
+// ApplySkills returned for the plan the changes were made from: it is
+// where the id of a skill this apply created comes from.
+func Apply(ctx context.Context, api API, changes []Change, skills []SkillResult) ([]Result, error) {
+	ids := map[string]string{}
+	for _, s := range skills {
+		ids[s.Change.Skill.Name] = s.Skill.ID
+	}
 	results := make([]Result, 0, len(changes))
 	for _, ch := range changes {
+		body := ch.Body
+		if ch.SendSkills {
+			refs, known := skillRefs(ch.Agent.Skills, ids)
+			if !known {
+				return results, fmt.Errorf("%s %s (%s): a skill it names was not applied", ch.Action, ch.Agent.Name, ch.Agent.File)
+			}
+			body = maps.Clone(ch.Body)
+			body["skills"] = refs
+		}
 		var cfg *funky.AgentConfig
 		var err error
 		switch ch.Action {
 		case Create:
-			cfg, err = api.CreateAgentConfig(ctx, ch.Body)
+			cfg, err = api.CreateAgentConfig(ctx, body)
 		case Update:
-			cfg, err = api.UpdateAgentConfig(ctx, ch.Remote.ID, ch.Body)
+			cfg, err = api.UpdateAgentConfig(ctx, ch.Remote.ID, body)
 		case Unchanged:
 			cfg = ch.Remote
 		}
@@ -138,6 +192,19 @@ func Apply(ctx context.Context, api API, changes []Change) ([]Result, error) {
 		results = append(results, Result{Change: ch, Config: cfg})
 	}
 	return results, nil
+}
+
+// skillRefs is an agent config's skills field for the named skills, in
+// the order given. known is false when one of them has no id in ids.
+func skillRefs(names []string, ids map[string]string) (refs []map[string]string, known bool) {
+	refs = make([]map[string]string, 0, len(names))
+	for _, name := range names {
+		if ids[name] == "" {
+			return nil, false
+		}
+		refs = append(refs, map[string]string{"skillId": ids[name]})
+	}
+	return refs, true
 }
 
 func remoteName(r funky.AgentConfig) string {
@@ -159,6 +226,7 @@ func remoteSpec(r funky.AgentConfig) (map[string]any, error) {
 		"credentials":   r.Credentials,
 		"setupCommands": r.SetupCommands,
 		"resources":     r.Resources,
+		"skills":        r.Skills,
 		"metadata":      r.Metadata,
 	}
 	out := make(map[string]any, len(raw))

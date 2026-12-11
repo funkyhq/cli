@@ -47,12 +47,14 @@ packages:
 setupCommands: []
 credentials: []
 resources: { cpuCount: 4, memoryMB: 4096 }
+skills: [pr-summary]
 metadata: { team: research }
 ```
 
 `inference`, `systemPrompt` and `network` are required; the rest default to empty.
 `resources` sizes the agent's sandbox in vCPUs and MiB of memory; a field left out is the
-default, 2 vCPUs and 1024 MiB.
+default, 2 vCPUs and 1024 MiB. `skills` lists the [skills](#skills) the agent has, by folder
+name.
 
 An agent is named by its file name, or by a `name:` field. The name is stored in the config's
 metadata as `funky.dev/name`, which is how the next `apply` finds the config to update.
@@ -110,8 +112,19 @@ deleted, so the way out is to rename the folder and the `name` in its `SKILL.md`
 A skill holds only plain files and folders (no symlinks), 30 MiB at most. `.DS_Store` files
 are left out.
 
-Agent files do not name skills yet. To give an agent a skill, put the skill's id in the agent
-config's `skills` through the API; `apply` leaves that field as it is.
+To give an agent a skill, list the folder's name under `skills` in the agent file:
+
+```yaml
+# agents/researcher.yaml
+skills: [pr-summary]
+```
+
+- Every name must be a folder in `skills/`. `apply` sends the id of the skill each folder
+  manages, so a new skill and the agent that uses it can go in one `apply`.
+- No version is sent. A task gets the latest version of each skill when it is created, so
+  changing a skill's files uploads a new version and does not touch the agent config.
+- The file is the whole list. Taking a name out takes the skill off the agent, and a file
+  with no `skills` clears any that were set through the API, a pinned version included.
 
 ## Authentication
 

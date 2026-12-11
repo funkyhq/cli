@@ -241,7 +241,7 @@ func TestPlanAsksNothingForWhatTheProjectLacks(t *testing.T) {
 	if changes := planSkills(t, client, root); changes != nil {
 		t.Errorf("skill changes = %+v; want none", changes)
 	}
-	changes, err := Plan(context.Background(), client, nil)
+	changes, err := Plan(context.Background(), client, nil, nil)
 	if err != nil || changes != nil {
 		t.Errorf("agent changes = %+v, %v; want none", changes, err)
 	}

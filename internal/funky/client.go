@@ -26,6 +26,7 @@ type AgentConfig struct {
 	Credentials   json.RawMessage `json:"credentials"`
 	SetupCommands json.RawMessage `json:"setupCommands"`
 	Resources     json.RawMessage `json:"resources"`
+	Skills        json.RawMessage `json:"skills,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
