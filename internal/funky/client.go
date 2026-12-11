@@ -29,6 +29,17 @@ type AgentConfig struct {
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
+// Skill is a skill as the API returns it, at its latest version.
+type Skill struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Archive is the SHA-256, in lowercase hex, of the archive this
+	// version was uploaded as.
+	Archive string `json:"archive"`
+	Version int    `json:"version"`
+}
+
 // APIError is the API's error envelope.
 type APIError struct {
 	Status    int
@@ -108,14 +119,78 @@ func (c *Client) UpdateAgentConfig(ctx context.Context, id string, body any) (*A
 	return &out, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	var reader io.Reader
-	if body != nil {
-		buf, err := json.Marshal(body)
-		if err != nil {
-			return err
+// ListSkills reads every page of the caller's skills, each at its latest
+// version.
+func (c *Client) ListSkills(ctx context.Context) ([]Skill, error) {
+	var all []Skill
+	after := ""
+	for {
+		q := url.Values{"limit": {"100"}}
+		if after != "" {
+			q.Set("after", after)
 		}
-		reader = bytes.NewReader(buf)
+		var page struct {
+			Data    []Skill `json:"data"`
+			HasMore bool    `json:"hasMore"`
+			LastID  string  `json:"lastId"`
+		}
+		if err := c.do(ctx, http.MethodGet, "/v1/skills?"+q.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Data...)
+		if !page.HasMore || page.LastID == "" {
+			return all, nil
+		}
+		after = page.LastID
+	}
+}
+
+// CreateSkill uploads archive, the gzipped tar of a skill folder's
+// contents, as a new skill at version 1. The API reads the skill's name
+// and description from the SKILL.md in the archive. A name is not unique:
+// uploading one that is in use makes a second skill, not a new version.
+func (c *Client) CreateSkill(ctx context.Context, archive []byte) (*Skill, error) {
+	var out Skill
+	if err := c.send(ctx, http.MethodPost, "/v1/skills", archiveType, archive, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateSkill uploads archive as the next version of the skill id. The
+// API always adds a version, even for the bytes it already holds, and
+// answers 409 when the archive's SKILL.md gives another name than the
+// skill has.
+func (c *Client) UpdateSkill(ctx context.Context, id string, archive []byte) (*Skill, error) {
+	var out Skill
+	if err := c.send(ctx, http.MethodPost, "/v1/skills/"+url.PathEscape(id), archiveType, archive, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// archiveType is the Content-Type of a skill upload. The API takes the
+// body as it comes and does not look at the type.
+const archiveType = "application/gzip"
+
+// do sends body as JSON, or no body when it is nil.
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	if body == nil {
+		return c.send(ctx, method, path, "", nil, out)
+	}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return c.send(ctx, method, path, "application/json", buf, out)
+}
+
+// send makes one request, with body sent as it is when contentType is
+// set, and decodes a JSON answer into out.
+func (c *Client) send(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	var reader io.Reader
+	if contentType != "" {
+		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
 	if err != nil {
@@ -126,8 +201,8 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
