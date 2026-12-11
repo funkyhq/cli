@@ -143,13 +143,61 @@ func TestApplyGivesAnAgentASkillCreatedInTheSameRun(t *testing.T) {
 	}
 }
 
+// A skill's folder can be anywhere: an agent file gives its path.
+func TestApplyGivesAnAgentASkillByItsPath(t *testing.T) {
+	api, client, root := setup(t, map[string]string{
+		"reviewer.yaml": researcher + "skills: [agents/skills/review-team-mr, audit, ./style]\n",
+	})
+	writeSkill(t, root, "audit", nil)
+	writeSkillAt(t, filepath.Join(root, "agents", "skills", "review-team-mr"), map[string]string{"rules.md": "one"})
+	writeSkillAt(t, filepath.Join(root, "style"), nil)
+
+	if got := actions(run(t, client, root)); got != "reviewer:create" {
+		t.Fatalf("first apply = %s; want a create", got)
+	}
+	if got := api.uploads(); got != "/v1/skills /v1/skills /v1/skills" {
+		t.Fatalf("uploads = %q; want three new skills", got)
+	}
+	// Uploaded in name order: audit, review-team-mr, style.
+	if got := skillsOf(t, api.configs[0]); got != "sk_2,sk_1,sk_3" {
+		t.Errorf("reviewer's skills = %s; want sk_2,sk_1,sk_3, in the file's order", got)
+	}
+	if got := actions(run(t, client, root)); got != "reviewer:unchanged" || len(api.updates) != 0 {
+		t.Fatalf("re-apply = %s, %d updates; want nothing to do", got, len(api.updates))
+	}
+
+	// A changed file is a new version of the skill, and no agent change.
+	writeSkillAt(t, filepath.Join(root, "agents", "skills", "review-team-mr"), map[string]string{"rules.md": "two"})
+	if got := skillActions(planSkills(t, client, root)); got != "audit:unchanged review-team-mr:update style:unchanged" {
+		t.Fatalf("skill plan = %s; want an update of review-team-mr only", got)
+	}
+	if got := actions(run(t, client, root)); got != "reviewer:unchanged" {
+		t.Fatalf("apply after the skill changed = %s; want the agent unchanged", got)
+	}
+
+	// The same folder, spelled another way, is the same skill.
+	writeAgentFile(t, root, "reviewer.yaml", researcher+"skills: [./agents/skills/review-team-mr/, skills/audit, style/../style]\n")
+	if got := actions(run(t, client, root)); got != "reviewer:unchanged" {
+		t.Fatalf("apply with the paths respelled = %s; want unchanged", got)
+	}
+}
+
+// Plan's own check, for skills that were not loaded with the agents:
+// project.LoadSkills, given the agents, finds this first.
 func TestPlanRejectsASkillWithNoFolder(t *testing.T) {
 	_, client, root := setup(t, map[string]string{
 		"researcher.yaml": researcher,
 		"reviewer.yaml":   researcher + "skills: [audit, ghost]\n",
 	})
 	writeSkill(t, root, "audit", nil)
-	skillChanges := planSkills(t, client, root)
+	skills, err := project.LoadSkills(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillChanges, err := PlanSkills(context.Background(), client, skills)
+	if err != nil {
+		t.Fatal(err)
+	}
 	asked := 0
 	client.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		asked++
@@ -157,7 +205,7 @@ func TestPlanRejectsASkillWithNoFolder(t *testing.T) {
 	})}
 
 	agents, _ := project.LoadAgents(root)
-	_, err := Plan(context.Background(), client, agents, skillChanges)
+	_, err = Plan(context.Background(), client, agents, skillChanges)
 	if err == nil {
 		t.Fatal("want an error")
 	}

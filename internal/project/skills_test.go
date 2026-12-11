@@ -81,7 +81,7 @@ func unpack(t *testing.T, archive []byte) []entry {
 }
 
 func TestLoadSkillsWithoutSkillsDir(t *testing.T) {
-	skills, err := LoadSkills(t.TempDir())
+	skills, err := LoadSkills(t.TempDir(), nil)
 	if err != nil || skills != nil {
 		t.Fatalf("LoadSkills = %v, %v; want no skills, no error", skills, err)
 	}
@@ -103,7 +103,7 @@ func TestLoadSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	skills, err := LoadSkills(root)
+	skills, err := LoadSkills(root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +129,136 @@ func TestLoadSkills(t *testing.T) {
 	}
 }
 
+// writeFile writes root/<path>, making the folders above it.
+func writeFile(t *testing.T, root, path, body string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(path))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A skill is wherever an agent file says it is.
+func TestLoadSkillsAnAgentPointsAt(t *testing.T) {
+	// The project is one folder down, so ../ has somewhere to go.
+	root := filepath.Join(t.TempDir(), "project")
+	writeFile(t, root, "skills/audit/SKILL.md", skillMD("audit"))
+	writeFile(t, root, "skills/unused/SKILL.md", skillMD("unused"))
+	writeFile(t, root, "agents/skills/review-team-mr/SKILL.md", skillMD("review-team-mr"))
+	writeFile(t, root, "agents/skills/review-team-mr/reference/rules.md", "# Rules\n")
+	writeFile(t, root, "top/SKILL.md", skillMD("top"))
+	writeFile(t, root, "../shared/lint/SKILL.md", skillMD("lint"))
+	// In no agent file and not in skills/, so not one of the project's.
+	writeFile(t, root, "drafts/idea/SKILL.md", "not frontmatter")
+	writeAgent(t, root, "a.yaml", minimal+"skills: [audit, agents/skills/review-team-mr, ./top]\n")
+	// The same folders again, one of them spelled another way.
+	writeAgent(t, root, "b.yaml", minimal+"skills: [agents//skills/review-team-mr/, skills/audit, ../shared/lint]\n")
+
+	agents, err := LoadAgents(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := LoadSkills(root, agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range skills {
+		rel, err := filepath.Rel(root, s.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s.Name+"="+filepath.ToSlash(rel))
+	}
+	want := "audit=skills/audit lint=../shared/lint review-team-mr=agents/skills/review-team-mr top=top unused=skills/unused"
+	if strings.Join(got, " ") != want {
+		t.Errorf("skills = %s\nwant     %s", strings.Join(got, " "), want)
+	}
+	wantFiles := []entry{{"SKILL.md", 0o644, skillMD("review-team-mr")}, {"reference/rules.md", 0o644, "# Rules\n"}}
+	if files := unpack(t, skills[2].Archive); !reflect.DeepEqual(files, wantFiles) {
+		t.Errorf("archive holds %+v; want %+v", files, wantFiles)
+	}
+}
+
+func TestLoadSkillsAnAgentPointsAtErrors(t *testing.T) {
+	cases := map[string]struct {
+		skills string // the agent file's skills
+		setup  func(t *testing.T, root string)
+		want   []string
+	}{
+		"a name with no folder": {
+			skills: "[ghost]",
+			want:   []string{filepath.Join("agents", "a.yaml") + ": skills: no skill folder", filepath.Join("skills", "ghost")},
+		},
+		"a path with no folder": {
+			skills: "[lib/ghost]",
+			want:   []string{filepath.Join("agents", "a.yaml") + ": skills: no skill folder", filepath.Join("lib", "ghost")},
+		},
+		"a path to a file": {
+			skills: "[lib/report]",
+			setup:  func(t *testing.T, root string) { writeFile(t, root, "lib/report", "hi") },
+			want:   []string{filepath.Join("lib", "report") + " is not a folder"},
+		},
+		"a path to a symlink": {
+			skills: "[lib/report]",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, "elsewhere/report/SKILL.md", skillMD("report"))
+				if err := os.Mkdir(filepath.Join(root, "lib"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(root, "elsewhere", "report"), filepath.Join(root, "lib", "report")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: []string{filepath.Join("lib", "report") + " is a symlink"},
+		},
+		"a folder with no SKILL.md": {
+			skills: "[lib/report]",
+			setup:  func(t *testing.T, root string) { writeFile(t, root, "lib/report/notes.md", "hi") },
+			want:   []string{filepath.Join("lib", "report") + ": no SKILL.md"},
+		},
+		"a folder under another name": {
+			skills: "[lib/report]",
+			setup:  func(t *testing.T, root string) { writeFile(t, root, "lib/report/SKILL.md", skillMD("weekly-report")) },
+			want:   []string{`name "weekly-report" must match the folder's name, "report"`},
+		},
+		"two folders with one name": {
+			skills: "[lib/report]",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, "lib/report/SKILL.md", skillMD("report"))
+				writeFile(t, root, "skills/report/SKILL.md", skillMD("report"))
+			},
+			want: []string{filepath.Join("skills", "report"), filepath.Join("lib", "report"), `are both named "report"`},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			Init(root)
+			writeAgent(t, root, "a.yaml", minimal+"skills: "+tc.skills+"\n")
+			if tc.setup != nil {
+				tc.setup(t, root)
+			}
+			agents, err := LoadAgents(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = LoadSkills(root, agents)
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v; want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 // What makes an unchanged skill upload nothing: the archive depends on
 // the files' paths, bytes and executable bits, and on nothing else.
 func TestSkillDigest(t *testing.T) {
@@ -140,7 +270,7 @@ func TestSkillDigest(t *testing.T) {
 		if edit != nil {
 			edit(root)
 		}
-		skills, err := LoadSkills(root)
+		skills, err := LoadSkills(root, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -335,7 +465,7 @@ func TestLoadSkillsErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			tc.setup(t, root)
-			_, err := LoadSkills(root)
+			_, err := LoadSkills(root, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v; want it to contain %q", err, tc.want)
 			}
