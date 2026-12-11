@@ -112,9 +112,16 @@ func archiveSkillName(archive []byte) (string, error) {
 	}
 }
 
+// writeSkill writes the skill folder root/skills/<name>.
 func writeSkill(t *testing.T, root, name string, files map[string]string) {
 	t.Helper()
-	dir := filepath.Join(root, project.SkillsDir, name)
+	writeSkillAt(t, filepath.Join(root, project.SkillsDir, name), files)
+}
+
+// writeSkillAt writes a skill folder at dir, named as the folder is.
+func writeSkillAt(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	name := filepath.Base(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +138,11 @@ func writeSkill(t *testing.T, root, name string, files map[string]string) {
 
 func planSkills(t *testing.T, client *funky.Client, root string) []SkillChange {
 	t.Helper()
-	skills, err := project.LoadSkills(root)
+	agents, err := project.LoadAgents(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := project.LoadSkills(root, agents)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +197,7 @@ func TestApplySkillsUploadsOnlyNewAndChangedFolders(t *testing.T) {
 	if got := api.uploads(); got != "/v1/skills /v1/skills" {
 		t.Fatalf("first apply uploaded to %q; want two new skills", got)
 	}
-	local, _ := project.LoadSkills(root)
+	local, _ := project.LoadSkills(root, nil)
 	for i, want := range []funky.Skill{
 		{ID: "sk_1", Name: "audit", Archive: local[0].Digest, Version: 1},
 		{ID: "sk_2", Name: "pr-summary", Archive: local[1].Digest, Version: 1},
@@ -215,7 +226,7 @@ func TestApplySkillsUploadsOnlyNewAndChangedFolders(t *testing.T) {
 	if got := api.uploads(); got != "/v1/skills/sk_2" {
 		t.Fatalf("third apply uploaded to %q; want only pr-summary's id", got)
 	}
-	local, _ = project.LoadSkills(root)
+	local, _ = project.LoadSkills(root, nil)
 	if got := api.skills[1]; got.Version != 2 || got.Archive != local[1].Digest {
 		t.Errorf("pr-summary = %+v; want v2 holding the new files", got)
 	}
@@ -284,7 +295,7 @@ func TestPlanSkillsRejectsAmbiguousName(t *testing.T) {
 		{ID: "x", Name: "report", Archive: "xx", Version: 1},
 		{ID: "b", Name: "audit", Archive: "bb", Version: 1},
 	}
-	skills, _ := project.LoadSkills(root)
+	skills, _ := project.LoadSkills(root, nil)
 	_, err := PlanSkills(context.Background(), client, skills)
 	if err == nil {
 		t.Fatal("want an error")
@@ -334,7 +345,7 @@ func TestPlanSkillsErrorIsReadable(t *testing.T) {
 	_, client, root := setup(t, nil)
 	writeSkill(t, root, "audit", nil)
 	client.Auth = funky.StaticToken("wrong")
-	skills, _ := project.LoadSkills(root)
+	skills, _ := project.LoadSkills(root, nil)
 	_, err := PlanSkills(context.Background(), client, skills)
 	if err == nil || !strings.Contains(err.Error(), "listing skills") || !strings.Contains(err.Error(), "invalid or missing credential") {
 		t.Fatalf("err = %v; want the API's message under \"listing skills\"", err)

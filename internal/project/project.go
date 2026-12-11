@@ -40,9 +40,11 @@ type Agent struct {
 	Credentials   []Credential        `yaml:"credentials"`
 	SetupCommands []string            `yaml:"setupCommands"`
 	Resources     *Resources          `yaml:"resources"`
-	// Skills names the skills the agent has: folders in skills/. It is
-	// not part of Spec, because the API takes skills by id and a folder's
-	// id is known only once apply has looked the skill up or uploaded it.
+	// Skills lists the skills the agent has, each a folder of this
+	// project: a name for the folder of that name in skills/, or a path
+	// for a folder anywhere else (see SkillDir). It is not part of Spec,
+	// because the API takes skills by id and a folder's id is known only
+	// once apply has looked the skill up or uploaded it.
 	Skills   []string       `yaml:"skills"`
 	Metadata map[string]any `yaml:"metadata"`
 
@@ -176,12 +178,15 @@ func (a *Agent) validate() error {
 		return fmt.Errorf("missing required field(s): %s", strings.Join(missing, ", "))
 	}
 	for i, skill := range a.Skills {
-		if len(skill) > maxSkillName || !skillNameRE.MatchString(skill) {
-			return fmt.Errorf("skills: %q is not a skill's name; list the names of folders in %s/", skill, SkillsDir)
+		if err := checkSkillEntry(skill); err != nil {
+			return fmt.Errorf("skills: %w", err)
 		}
 		for _, earlier := range a.Skills[:i] {
 			if earlier == skill {
 				return fmt.Errorf("skills: %q is listed twice", skill)
+			}
+			if SkillDir(earlier) == SkillDir(skill) {
+				return fmt.Errorf("skills: %q and %q are the same folder", earlier, skill)
 			}
 		}
 	}

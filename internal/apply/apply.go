@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -57,8 +56,10 @@ type Change struct {
 // without agent files asks the API nothing.
 //
 // skills is the plan for the project's skill folders. An agent's skills
-// are names of those folders, and are sent as the ids of the skills the
+// are among those folders, and are sent as the ids of the skills the
 // folders manage, with no version: the agent gets each skill's latest.
+// A project's skill folders have different names (project.LoadSkills
+// sees to it), so a folder is found by its name.
 func Plan(ctx context.Context, api API, agents []project.Agent, skills []SkillChange) ([]Change, error) {
 	if len(agents) == 0 {
 		return nil, nil
@@ -73,9 +74,8 @@ func Plan(ctx context.Context, api API, agents []project.Agent, skills []SkillCh
 	}
 	for _, agent := range agents {
 		for _, skill := range agent.Skills {
-			if _, ok := ids[skill]; !ok {
-				return nil, fmt.Errorf("%s: skills: no skill folder %s",
-					agent.File, filepath.Join(project.SkillsDir, skill))
+			if _, ok := ids[project.SkillName(skill)]; !ok {
+				return nil, fmt.Errorf("%s: skills: no skill folder %s", agent.File, project.SkillDir(skill))
 			}
 		}
 	}
@@ -194,15 +194,17 @@ func Apply(ctx context.Context, api API, changes []Change, skills []SkillResult)
 	return results, nil
 }
 
-// skillRefs is an agent config's skills field for the named skills, in
-// the order given. known is false when one of them has no id in ids.
-func skillRefs(names []string, ids map[string]string) (refs []map[string]string, known bool) {
-	refs = make([]map[string]string, 0, len(names))
-	for _, name := range names {
-		if ids[name] == "" {
+// skillRefs is an agent config's skills field for an agent file's
+// skills, in the order given. ids is keyed by skill name; known is false
+// when one of the skills has no id in it.
+func skillRefs(entries []string, ids map[string]string) (refs []map[string]string, known bool) {
+	refs = make([]map[string]string, 0, len(entries))
+	for _, entry := range entries {
+		id := ids[project.SkillName(entry)]
+		if id == "" {
 			return nil, false
 		}
-		refs = append(refs, map[string]string{"skillId": ids[name]})
+		refs = append(refs, map[string]string{"skillId": id})
 	}
 	return refs, true
 }

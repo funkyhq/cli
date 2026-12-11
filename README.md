@@ -53,8 +53,7 @@ metadata: { team: research }
 
 `inference`, `systemPrompt` and `network` are required; the rest default to empty.
 `resources` sizes the agent's sandbox in vCPUs and MiB of memory; a field left out is the
-default, 2 vCPUs and 1024 MiB. `skills` lists the [skills](#skills) the agent has, by folder
-name.
+default, 2 vCPUs and 1024 MiB. `skills` lists the [skills](#skills) the agent has, by folder.
 
 An agent is named by its file name, or by a `name:` field. The name is stored in the config's
 metadata as `funky.dev/name`, which is how the next `apply` finds the config to update.
@@ -72,7 +71,8 @@ Flags: `--dry-run` shows the plan only; `--auto-approve` skips the confirmation.
 ## Skills
 
 A skill is a folder of instructions, scripts and reference files that an agent loads when a
-task calls for it. One folder per skill in `skills/`, beside `agents/`:
+task calls for it. One folder per skill. The usual place is `skills/`, beside `agents/`, and
+a skill can also live [anywhere else in the repository](#skills-in-other-folders):
 
 ```
 agents/
@@ -125,6 +125,37 @@ skills: [pr-summary]
   changing a skill's files uploads a new version and does not touch the agent config.
 - The file is the whole list. Taking a name out takes the skill off the agent, and a file
   with no `skills` clears any that were set through the API, a pinned version included.
+
+### Skills in other folders
+
+A skill does not have to be in `skills/`. Give the agent the folder's path instead of its
+name, and `apply` uploads that folder too:
+
+```
+agents/
+  researcher.yaml
+  skills/
+    review-team-mr/
+      SKILL.md
+```
+
+```yaml
+# agents/researcher.yaml
+skills:
+  - pr-summary                    # a name: the folder skills/pr-summary
+  - agents/skills/review-team-mr  # a path: this folder
+```
+
+- An entry with a `/` in it is a path; one without is a name in `skills/`. For a folder at
+  the top of the project, write `./review-team-mr`.
+- A path starts from the folder you run `funky apply` in, not from the agent file, and
+  cannot start with `/`. `../` works, for a skill kept beside the project.
+- The rules for a skill are the same wherever it is: the folder's name is the skill's name
+  and the `name` in its `SKILL.md`, and the folder cannot be a symlink.
+- Two folders of one project cannot have the same name, wherever they are, because a folder
+  updates the skill that has its name.
+- Every folder in `skills/` is uploaded, used by an agent or not. A folder anywhere else is
+  uploaded only if an agent file points at it.
 
 ## Authentication
 

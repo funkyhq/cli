@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -38,7 +39,7 @@ const maxSkillName = 64
 // does, in UTF-16 code units.
 const maxSkillDescription = 1024
 
-// Skill is one skills/<name>/ folder, packed the way the API takes it.
+// Skill is one skill folder, packed the way the API takes it.
 type Skill struct {
 	// Name is the folder's name, and the name its SKILL.md gives.
 	Name string
@@ -54,23 +55,68 @@ type Skill struct {
 	Digest string
 }
 
-// LoadSkills reads every folder directly under root/skills, sorted by
-// name. A project without a skills folder has no skills. Files beside
-// the skill folders, and folders whose name starts with a dot, are not
-// skills and are skipped. A symlink is refused rather than skipped, so
-// a skill that is linked in from elsewhere does not silently go missing.
-func LoadSkills(root string) ([]Skill, error) {
+// SkillDir is the folder an entry of an agent file's skills means,
+// relative to the project root. A name is short for the folder of that
+// name in skills/; an entry with a slash in it is the folder's own path,
+// so a skill can live anywhere in the project.
+func SkillDir(entry string) string {
+	if !strings.Contains(entry, "/") {
+		return filepath.Join(SkillsDir, entry)
+	}
+	return filepath.Clean(filepath.FromSlash(entry))
+}
+
+// SkillName is the name of the skill an entry of an agent file's skills
+// means: its folder's name.
+func SkillName(entry string) string {
+	return filepath.Base(SkillDir(entry))
+}
+
+// checkSkillEntry refuses an entry of an agent file's skills that cannot
+// be a skill's folder, before any folder is looked at.
+func checkSkillEntry(entry string) error {
+	if !strings.Contains(entry, "/") {
+		if !validSkillName(entry) {
+			return fmt.Errorf("%q is not a skill's name; give the name of a folder in %s/, or the path of a skill's folder",
+				entry, SkillsDir)
+		}
+		return nil
+	}
+	if strings.HasPrefix(entry, "/") {
+		return fmt.Errorf("%q: give the path from the project's folder, not from the root of the disk", entry)
+	}
+	if !validSkillName(SkillName(entry)) {
+		return fmt.Errorf("%q: a skill's folder name must be 1-64 characters: lowercase letters, digits and single hyphens", entry)
+	}
+	return nil
+}
+
+func validSkillName(name string) bool {
+	return len(name) <= maxSkillName && skillNameRE.MatchString(name)
+}
+
+// LoadSkills reads the project's skills, sorted by name: every folder
+// directly under root/skills, and every other folder an agent's skills
+// point at. A project without a skills folder has only the latter.
+//
+// In root/skills, files beside the skill folders, and folders whose name
+// starts with a dot, are not skills and are skipped. A symlink is refused
+// rather than skipped, so a skill that is linked in from elsewhere does
+// not silently go missing.
+//
+// Two folders with one name are refused: a folder manages the skill that
+// has its name, so the two would take turns overwriting one skill.
+func LoadSkills(root string, agents []Agent) ([]Skill, error) {
+	// Keyed by SkillDir's form of the path, so a folder in skills/ that
+	// an agent also names is read once.
+	loaded := map[string]bool{}
+	var skills []Skill
+
 	dir := filepath.Join(root, SkillsDir)
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-
-	// os.ReadDir sorts by name.
-	var skills []Skill
 	for _, e := range entries {
 		if e.Type()&fs.ModeSymlink != 0 {
 			return nil, fmt.Errorf("%s is a symlink: a skill is a real folder under %s",
@@ -83,13 +129,49 @@ func LoadSkills(root string) ([]Skill, error) {
 		if err != nil {
 			return nil, err
 		}
+		loaded[filepath.Join(SkillsDir, e.Name())] = true
 		skills = append(skills, skill)
+	}
+
+	for _, agent := range agents {
+		for _, entry := range agent.Skills {
+			rel := SkillDir(entry)
+			if loaded[rel] {
+				continue
+			}
+			dir := filepath.Join(root, rel)
+			info, err := os.Lstat(dir)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				return nil, fmt.Errorf("%s: skills: no skill folder %s", agent.File, dir)
+			case err != nil:
+				return nil, err
+			case info.Mode()&fs.ModeSymlink != 0:
+				return nil, fmt.Errorf("%s: skills: %s is a symlink: a skill is a real folder", agent.File, dir)
+			case !info.IsDir():
+				return nil, fmt.Errorf("%s: skills: %s is not a folder", agent.File, dir)
+			}
+			skill, err := loadSkill(dir, filepath.Base(rel))
+			if err != nil {
+				return nil, err
+			}
+			loaded[rel] = true
+			skills = append(skills, skill)
+		}
+	}
+
+	sort.SliceStable(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
+	for i := 1; i < len(skills); i++ {
+		if a, b := skills[i-1], skills[i]; a.Name == b.Name {
+			return nil, fmt.Errorf("%s and %s are both named %q: the skills of one project need different names",
+				a.Dir, b.Dir, a.Name)
+		}
 	}
 	return skills, nil
 }
 
 func loadSkill(dir, name string) (Skill, error) {
-	if len(name) > maxSkillName || !skillNameRE.MatchString(name) {
+	if !validSkillName(name) {
 		return Skill{}, fmt.Errorf(
 			"%s: a skill's folder name must be 1-64 characters: lowercase letters, digits and single hyphens", dir)
 	}

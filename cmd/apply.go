@@ -32,12 +32,16 @@ version with only the changed fields. Removing a file does not archive its
 config.
 
 Each folder in skills/ is one skill, named by its folder, with a SKILL.md
-at its top level. A new folder is uploaded as a new skill, a folder whose
-files changed as the skill's next version, and an unchanged one is not
-uploaded. Removing a folder leaves its skill in place.
+at its top level, and so is each folder an agent file points at. A new
+folder is uploaded as a new skill, a folder whose files changed as the
+skill's next version, and an unchanged one is not uploaded. Removing a
+folder leaves its skill in place.
 
-An agent file's skills: field lists the folders in skills/ the agent has.
-A task gets the latest version of each when it is created, so changing a
+An agent file's skills: field lists the skills the agent has: a name for
+a folder in skills/, or a path (anything with a slash, such as
+agents/skills/pr-summary or ./pr-summary) for a skill folder kept
+anywhere else. A path starts from the folder apply runs in. A task gets
+the latest version of each skill when it is created, so changing a
 skill's files does not change the agent configs that use it.
 
 apply shows the plan and asks for confirmation before changing anything.`,
@@ -65,7 +69,7 @@ apply shows the plan and asks for confirmation before changing anything.`,
 		if err != nil {
 			return err
 		}
-		skills, err := project.LoadSkills(".")
+		skills, err := project.LoadSkills(".", agents)
 		if err != nil {
 			return err
 		}
