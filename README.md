@@ -1,7 +1,8 @@
 # funky
 
 Manage [Funky Cloud](https://platform.funky.dev) agents as code. Describe each agent in a YAML
-file, then `funky apply` creates or updates it — like Terraform, for agent configs.
+file and keep each skill in a folder, then `funky apply` creates or updates them — like
+Terraform, for agent configs and skills.
 
 ## Install
 
@@ -65,6 +66,52 @@ metadata as `funky.dev/name`, which is how the next `apply` finds the config to 
 - never archives anything: removing a file leaves its config in place.
 
 Flags: `--dry-run` shows the plan only; `--auto-approve` skips the confirmation.
+
+## Skills
+
+A skill is a folder of instructions, scripts and reference files that an agent loads when a
+task calls for it. One folder per skill in `skills/`, beside `agents/`:
+
+```
+agents/
+  researcher.yaml
+skills/
+  pr-summary/
+    SKILL.md
+    scripts/diff.sh
+```
+
+Every skill has a `SKILL.md` at its top level, which starts with the skill's name and a
+description of what it does and when to use it:
+
+```markdown
+---
+name: pr-summary
+description: Summarizes a pull request. Use when asked to review or describe one.
+---
+
+Run `scripts/diff.sh`, then write the summary.
+```
+
+The `name` must be the folder's name: lowercase letters, digits and single hyphens.
+
+`funky apply` uploads the skills together with the agent configs:
+
+- a folder with a new name becomes a new skill;
+- a folder whose files changed becomes the next version of its skill;
+- a folder that has not changed is not uploaded. What counts is each file's path, content and
+  executable bit, not its dates or owner;
+- removing a folder leaves its skill in place.
+
+A folder updates the skill that has its name. If two skills already have that name, `apply`
+stops and lists their ids, because it cannot tell which one the folder means. Skills cannot be
+deleted, so the way out is to rename the folder and the `name` in its `SKILL.md`.
+
+A skill holds only plain files and folders (no symlinks), 30 MiB at most. `.DS_Store` files
+are left out.
+
+Agent files do not name skills yet. To give an agent a skill, put the skill's id in the agent
+config's `skills` through the API; `apply` leaves that field as it is.
 
 ## Authentication
 
