@@ -1,5 +1,6 @@
 // Package project reads a funky project directory: the agents/ folder
-// `funky init` creates, holding one agent config per YAML file.
+// `funky init` creates, holding one agent config per YAML file, and the
+// skills/ folder beside it, holding one folder per skill.
 package project
 
 import (
