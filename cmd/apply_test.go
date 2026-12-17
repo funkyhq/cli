@@ -148,7 +148,7 @@ func TestClientRejectsCredentialsInLockfileOrigin(t *testing.T) {
 	t.Setenv("FUNKY_API_KEY", "test-key")
 	for _, endpoint := range []string{"https://user:secret@example.org", "https://example.org?token=secret", "https://example.org#secret"} {
 		t.Setenv("FUNKY_API_URL", endpoint)
-		if _, _, _, err := newClient(); err == nil || strings.Contains(err.Error(), "secret") {
+		if _, _, _, err := newClient(t.Context()); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Fatal("expected a safe error", err)
 		}
 	}

@@ -16,10 +16,10 @@ var noBrowser bool
 
 var loginCmd = &cobra.Command{
 	Use:   "login",
-	Short: "Log in with the legacy browser service",
+	Short: "Sign in to Funky Cloud and select a project",
 	Long: `Log in to Funky Cloud as yourself. This opens your browser, where you sign
 in, pick the project the CLI should work in, and approve this machine. Run it
-again to switch projects. The new Cloud API requires FUNKY_API_KEY for apply.
+again to switch projects.
 
 The login lasts 90 days and can be revoked from Settings in the web app or
 with ` + "`funky logout`" + `. On a machine without a browser, use --no-browser and
@@ -45,7 +45,12 @@ paste the code the page shows.`,
 				}
 				credentialInFile = inFile
 				if old != nil {
-					_ = auth.NewConsole(old.Console).Logout(cmd.Context(), old.Credential)
+					if err := auth.NewConsole(old.Console).Logout(cmd.Context(), old.Credential); err != nil {
+						fmt.Fprintln(cmd.ErrOrStderr(), "Warning: couldn't revoke the previous login. Check your CLI sessions in Settings.")
+					}
+					if old.Console != s.Console {
+						auth.ForgetCredential(old)
+					}
 				}
 				return nil
 			},
@@ -106,12 +111,12 @@ var whoamiCmd = &cobra.Command{
 			return nil
 		}
 		ep := auth.EndpointsFromEnv()
-		session, err := loadSession(ep)
+		tokens, err := loginTokens(ep)
 		if err != nil {
 			return err
 		}
 		// Asks the server, so a revoked login or lost access shows up here.
-		access, err := auth.NewConsole(ep.Console).AccessToken(cmd.Context(), session.Credential)
+		access, err := tokens.Access(cmd.Context())
 		if err != nil {
 			return err
 		}

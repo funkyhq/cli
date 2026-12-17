@@ -19,21 +19,24 @@ type Endpoints struct {
 }
 
 const (
-	DefaultAPIURL      = "https://api.funky.dev"
-	DefaultConsoleURL  = "https://agents.funky.dev"
-	DefaultPlatformURL = "https://platform.funky.dev"
-	// Saved browser logins follow the CLI console, independently of the public API.
-	LegacyAPIURL = "https://api.funky.dev"
+	DefaultAPIURL     = "https://api.funky.dev"
+	DefaultConsoleURL = "https://console.funky.dev"
 )
 
 // EndpointsFromEnv reads FUNKY_API_URL, FUNKY_CONSOLE_URL and
 // FUNKY_PLATFORM_URL, for developing against non-production services.
 func EndpointsFromEnv() Endpoints {
 	api := envOr("FUNKY_API_URL", DefaultAPIURL)
+	// A local development server can serve all three paths.
+	consoleURL := DefaultConsoleURL
+	if api != DefaultAPIURL {
+		consoleURL = api
+	}
+	consoleURL = envOr("FUNKY_CONSOLE_URL", consoleURL)
 	return Endpoints{
 		API:      api,
-		Console:  envOr("FUNKY_CONSOLE_URL", envOr("FUNKY_API_URL", DefaultConsoleURL)),
-		Platform: envOr("FUNKY_PLATFORM_URL", DefaultPlatformURL),
+		Console:  consoleURL,
+		Platform: envOr("FUNKY_PLATFORM_URL", consoleURL),
 	}
 }
 

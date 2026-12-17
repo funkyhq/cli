@@ -29,6 +29,7 @@ type fakeCloud struct {
 	mu         sync.Mutex
 	codes      map[string]string // code -> challenge
 	accessHits int
+	logouts    int
 	srv        *httptest.Server
 }
 
@@ -52,6 +53,13 @@ func newFakeCloud(t *testing.T) *fakeCloud {
 			fmt.Fprint(w, `{"credential":"fkc_test","expires_at":"2027-01-01T00:00:00Z",
 				"user":{"email":"alice@example.com","name":"Alice"},
 				"org":{"id":"o1","name":"Acme","slug":"acme"},"project":{"id":"p1","name":"Production","slug":"production"}}`)
+		case "/console/v1/cli/logout":
+			if r.Header.Get("Authorization") != "Bearer fkc_test" {
+				w.WriteHeader(401)
+				return
+			}
+			f.logouts++
+			w.WriteHeader(204)
 		case "/console/v1/cli/access-token":
 			f.accessHits++
 			if r.Header.Get("Authorization") != "Bearer fkc_test" {
@@ -59,7 +67,7 @@ func newFakeCloud(t *testing.T) *fakeCloud {
 				fmt.Fprint(w, `{"type":"error","error":{"type":"authentication_error","message":"invalid CLI credential"}}`)
 				return
 			}
-			fmt.Fprintf(w, `{"access_token":"managed_%d","expires_in":300,"org":{"name":"Acme"},"project":{"name":"Production"}}`, f.accessHits)
+			fmt.Fprintf(w, `{"access_token":"managed_%d","expires_in":300,"org":{"id":"o1","name":"Acme"},"project":{"id":"p1","name":"Production"}}`, f.accessHits)
 		default:
 			w.WriteHeader(404)
 		}
@@ -145,6 +153,33 @@ func TestLoopbackLogin(t *testing.T) {
 	}
 }
 
+func TestFailedSaveRevokesTheNewLogin(t *testing.T) {
+	cloud := newFakeCloud(t)
+	browser := make(chan string, 1)
+	saveErr := errors.New("cannot write session")
+	_, err := Login(t.Context(), LoginOptions{
+		Endpoints: cloud.endpoints(),
+		Out:       &bytes.Buffer{},
+		Save:      func(*Session) error { return saveErr },
+		OpenBrowser: func(link string) error {
+			code, q := cloud.authorize(link)
+			if q.Get("device") == "" {
+				t.Error("missing device name")
+			}
+			go func() { browser <- visit(t, q.Get("port"), url.Values{"code": {code}, "state": {q.Get("state")}}) }()
+			return nil
+		},
+	})
+	if !errors.Is(err, saveErr) || <-browser != "https://platform.test/cli/error?reason=failed" {
+		t.Fatalf("save failure: %v", err)
+	}
+	cloud.mu.Lock()
+	defer cloud.mu.Unlock()
+	if cloud.logouts != 1 {
+		t.Errorf("expected the unsaved grant to be revoked")
+	}
+}
+
 func TestLoopbackLoginCancelledInBrowser(t *testing.T) {
 	cloud := newFakeCloud(t)
 	browser := make(chan string, 1)
@@ -221,7 +256,7 @@ func TestPasteLogin(t *testing.T) {
 func TestTokenSourceRefreshesBeforeExpiry(t *testing.T) {
 	cloud := newFakeCloud(t)
 	now := time.Unix(0, 0)
-	src := &TokenSource{Console: NewConsole(cloud.srv.URL), Credential: "fkc_test", Now: func() time.Time { return now }}
+	src := &TokenSource{Console: NewConsole(cloud.srv.URL), Credential: "fkc_test", OrganizationID: "o1", ProjectID: "p1", Now: func() time.Time { return now }}
 	first, _ := src.Token(context.Background())
 	again, _ := src.Token(context.Background())
 	if first != "managed_1" || again != first {
@@ -234,6 +269,25 @@ func TestTokenSourceRefreshesBeforeExpiry(t *testing.T) {
 	bad := &TokenSource{Console: NewConsole(cloud.srv.URL), Credential: "fkc_revoked"}
 	if _, err := bad.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid CLI credential") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTokenRefreshCannotChangeTheProject(t *testing.T) {
+	now := time.Unix(0, 0)
+	var project string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"access_token":"fka_session","expires_in":300,"org":{"id":"o1"},"project":{"id":%q}}`, project)
+	}))
+	defer server.Close()
+	project = "approved"
+	src := &TokenSource{Console: NewConsole(server.URL), Credential: "fkc_saved", OrganizationID: "o1", ProjectID: project, Now: func() time.Time { return now }}
+	if _, err := src.Token(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	project = "other"
+	if token, err := src.Token(t.Context()); err == nil || token != "" {
+		t.Fatal("refresh changed the project")
 	}
 }
 
@@ -336,40 +390,38 @@ func TestLoadReportsAnUnreadableKeychain(t *testing.T) {
 	}
 }
 
-func TestLoadMovesALegacyLoginToTheNewHost(t *testing.T) {
+func TestLoginStaysBoundToIssuingConsole(t *testing.T) {
 	keyring.MockInit()
-	dir := t.TempDir()
-	t.Setenv("FUNKY_CONFIG_DIR", dir)
-	path := filepath.Join(dir, "session.json")
-	s := &Session{Credential: "fkc_legacy", Console: LegacyAPIURL}
-	s.User.Email = "alice@example.com"
-	if _, err := Save(s); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := Load()
-	if err != nil || got.Console != DefaultConsoleURL || got.Credential != "fkc_legacy" || got.User.Email != "alice@example.com" {
-		t.Fatalf("Load = %+v, %v; want the same login on %s", got, err, DefaultConsoleURL)
-	}
-	raw, _ := os.ReadFile(path)
-	if !strings.Contains(string(raw), DefaultConsoleURL) || strings.Contains(string(raw), "fkc_legacy") {
-		t.Fatalf("session file after migration = %s", raw)
-	}
-	if _, err := keyring.Get(keyringService, keyringAccount(LegacyAPIURL, path)); !errors.Is(err, keyring.ErrNotFound) {
-		t.Fatalf("legacy keychain entry still present: %v", err)
-	}
-	again, err := Load()
-	if err != nil || again.Credential != "fkc_legacy" || again.Console != DefaultConsoleURL {
-		t.Fatalf("second Load = %+v, %v", again, err)
+	t.Setenv("FUNKY_CONFIG_DIR", t.TempDir())
+	for _, host := range []string{"https://agents.funky.dev", "https://api.funky.dev"} {
+		previous := &Session{Credential: "fkc_previous", Console: host}
+		if _, err := Save(previous); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Load(); err != nil || got.Console != host || got.Credential != previous.Credential {
+			t.Fatalf("login changed issuers: %+v %v", got, err)
+		}
 	}
 }
 
-func TestLoadMovesALegacyFileLogin(t *testing.T) {
-	keyring.MockInitWithError(errors.New("no keychain"))
-	t.Setenv("FUNKY_CONFIG_DIR", t.TempDir())
-	Save(&Session{Credential: "fkc_legacy", Console: LegacyAPIURL})
-	got, err := Load()
-	if err != nil || got.Console != DefaultConsoleURL || got.Credential != "fkc_legacy" {
-		t.Fatalf("Load = %+v, %v", got, err)
+func TestCloudEndpoints(t *testing.T) {
+	t.Setenv("FUNKY_CONSOLE_URL", "")
+	t.Setenv("FUNKY_PLATFORM_URL", "")
+	for _, v := range []string{"", "https://api.funky.dev/"} {
+		t.Setenv("FUNKY_API_URL", v)
+		want := Endpoints{API: "https://api.funky.dev", Console: "https://console.funky.dev", Platform: "https://console.funky.dev"}
+		if got := EndpointsFromEnv(); got != want {
+			t.Fatalf("endpoints = %+v", got)
+		}
+	}
+	t.Setenv("FUNKY_API_URL", "http://localhost:8000/")
+	got := EndpointsFromEnv()
+	if got.Console != got.API || got.Platform != got.API {
+		t.Fatalf("local endpoints = %+v", got)
+	}
+	t.Setenv("FUNKY_CONSOLE_URL", "https://console.test/")
+	t.Setenv("FUNKY_PLATFORM_URL", "https://web.test/")
+	if got := EndpointsFromEnv(); got.Console != "https://console.test" || got.Platform != "https://web.test" {
+		t.Fatalf("overrides = %+v", got)
 	}
 }

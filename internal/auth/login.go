@@ -45,6 +45,9 @@ type LoginOptions struct {
 // with NoBrowser), and exchanges it — with a PKCE verifier that never
 // leaves this process — for a CLI credential.
 func Login(ctx context.Context, o LoginOptions) (*Session, error) {
+	if strings.TrimSpace(o.DeviceName) == "" {
+		o.DeviceName = "This computer"
+	}
 	verifier := randomString(32)
 	q := url.Values{
 		"state":                 {randomString(24)},
@@ -66,6 +69,8 @@ func Login(ctx context.Context, o LoginOptions) (*Session, error) {
 		}
 		if o.Save != nil {
 			if err := o.Save(s); err != nil {
+				// No local copy can revoke the new grant later.
+				_ = console.Logout(ctx, s.Credential)
 				return nil, fmt.Errorf("saving the login: %w", err)
 			}
 		}
@@ -117,6 +122,8 @@ func loopbackLogin(ctx context.Context, o LoginOptions, q url.Values, finish fin
 	results := make(chan result, 1)
 	var once sync.Once
 	page := func(w http.ResponseWriter, r *http.Request, path string) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		http.Redirect(w, r, o.Endpoints.Platform+path, http.StatusFound)
 	}
 	mux := http.NewServeMux()
@@ -135,7 +142,7 @@ func loopbackLogin(ctx context.Context, o LoginOptions, q url.Values, finish fin
 				results <- result{err: errors.New("login cancelled in the browser")}
 				return
 			}
-			s, err := finish(r.Context(), cb.Get("code"))
+			s, err := finish(ctx, cb.Get("code"))
 			if err != nil {
 				reason := "failed"
 				var apiErr *funky.APIError

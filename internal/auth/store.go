@@ -108,20 +108,15 @@ func Load() (*Session, error) {
 		}
 		s.Credential = secret
 	}
-	if s.Console == LegacyAPIURL {
-		migrateLegacyConsole(&s, path)
-	}
+	// A credential belongs to its issuing console. Old logins require a new approval.
 	return &s, nil
 }
 
-// Older CLI sessions used the host now reserved for the public API. Move
-// those logins to the CLI console. A failed rewrite is retried on next load.
-func migrateLegacyConsole(s *Session, path string) {
-	s.Console = DefaultConsoleURL
-	if _, err := Save(s); err != nil {
-		return
+// ForgetCredential removes the old keychain entry after switching consoles.
+func ForgetCredential(s *Session) {
+	if path, err := sessionPath(); err == nil {
+		_ = keyring.Delete(keyringService, keyringAccount(s.Console, path))
 	}
-	_ = keyring.Delete(keyringService, keyringAccount(LegacyAPIURL, path))
 }
 
 // Delete forgets the saved session, wherever its parts are.
@@ -131,7 +126,7 @@ func Delete(s *Session) error {
 		return err
 	}
 	if s != nil {
-		_ = keyring.Delete(keyringService, keyringAccount(s.Console, path))
+		ForgetCredential(s)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
