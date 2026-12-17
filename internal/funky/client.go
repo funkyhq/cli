@@ -12,44 +12,71 @@ import (
 	"strings"
 )
 
-// AgentConfig is an agent config as the API returns it. The spec fields
-// are kept as raw JSON so a plan can compare them with a local file
-// without this package modelling every nested shape.
-type AgentConfig struct {
-	ID            string          `json:"id"`
-	Version       int             `json:"version"`
-	ArchivedAt    string          `json:"archivedAt,omitempty"`
-	Inference     json.RawMessage `json:"inference"`
-	SystemPrompt  json.RawMessage `json:"systemPrompt"`
-	Network       json.RawMessage `json:"network"`
-	Packages      json.RawMessage `json:"packages"`
-	Credentials   json.RawMessage `json:"credentials"`
-	SetupCommands json.RawMessage `json:"setupCommands"`
-	Resources     json.RawMessage `json:"resources"`
-	Skills        json.RawMessage `json:"skills,omitempty"`
-	Metadata      json.RawMessage `json:"metadata,omitempty"`
+// AgentSpec contains the complete set of writable fields. A replacement must
+// include empty lists and explicit nulls to clear previously set values.
+type AgentSpec struct {
+	Name         string   `json:"name" yaml:"name"`
+	Harness      string   `json:"harness" yaml:"harness"`
+	Model        string   `json:"model" yaml:"model"`
+	BYOKProvider *string  `json:"byok_provider" yaml:"byok_provider"`
+	SystemPrompt *string  `json:"system_prompt" yaml:"system_prompt"`
+	Network      Network  `json:"network" yaml:"network"`
+	Packages     Packages `json:"packages" yaml:"packages"`
+	SkillIDs     []string `json:"skill_ids" yaml:"skill_ids"`
 }
 
-// Skill is a skill as the API returns it, at its latest version.
+type Packages struct {
+	Pip []string `json:"pip" yaml:"pip"`
+	NPM []string `json:"npm" yaml:"npm"`
+}
+
+type Network struct {
+	Type string `json:"type" yaml:"type"`
+	// Required for limited networks, forbidden for unrestricted ones.
+	AllowedHosts *[]string `json:"allowed_hosts,omitempty" yaml:"allowed_hosts"`
+}
+
+type AgentConfig struct {
+	AgentSpec
+	ID         string `json:"id"`
+	Version    int    `json:"version"`
+	ArchivedAt string `json:"archived_at"`
+}
+
+type Harness struct {
+	ID            string         `json:"id"`
+	Connected     bool           `json:"connected"`
+	BYOKProviders []string       `json:"byok_providers"`
+	Models        []HarnessModel `json:"models"`
+}
+
+type HarnessModel struct {
+	ID string `json:"id"`
+}
+
+// Each skill upload has its own immutable ID. Cloud hashes the normalized ZIP.
 type Skill struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	// Archive is the SHA-256, in lowercase hex, of the archive this
-	// version was uploaded as.
-	Archive string `json:"archive"`
-	Version int    `json:"version"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	SHA256    string `json:"sha256"`
+	FileCount int    `json:"file_count"`
+	SizeBytes int    `json:"size_bytes"`
 }
 
 // APIError is the API's error envelope.
 type APIError struct {
 	Status    int
 	Type      string
+	Code      string
+	Param     string
 	Message   string
 	RequestID string
 }
 
 func (e *APIError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("funky: %s (HTTP %d): %s", e.Code, e.Status, e.Message)
+	}
 	if e.Type == "" {
 		return fmt.Sprintf("funky: HTTP %d: %s", e.Status, e.Message)
 	}
@@ -76,103 +103,73 @@ func NewClient(baseURL string, auth TokenSource) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Auth: auth, HTTP: http.DefaultClient}
 }
 
-// ListAgentConfigs reads every page of the caller's agent configs,
-// archived ones included.
+func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
+	var page struct {
+		Data []T `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &page); err != nil {
+		return nil, err
+	}
+	if page.Data == nil {
+		return nil, fmt.Errorf("funky: missing data in %s response", path)
+	}
+	return page.Data, nil
+}
+
+func (c *Client) ListHarnesses(ctx context.Context) ([]Harness, error) {
+	return list[Harness](ctx, c, "/v1/harnesses")
+}
+
 func (c *Client) ListAgentConfigs(ctx context.Context) ([]AgentConfig, error) {
-	var all []AgentConfig
-	after := ""
-	for {
-		q := url.Values{"limit": {"100"}}
-		if after != "" {
-			q.Set("after", after)
-		}
-		var page struct {
-			Data    []AgentConfig `json:"data"`
-			HasMore bool          `json:"hasMore"`
-			LastID  string        `json:"lastId"`
-		}
-		if err := c.do(ctx, http.MethodGet, "/v1/agent-configs?"+q.Encode(), nil, &page); err != nil {
-			return nil, err
-		}
-		all = append(all, page.Data...)
-		if !page.HasMore || page.LastID == "" {
-			return all, nil
-		}
-		after = page.LastID
-	}
+	return list[AgentConfig](ctx, c, "/v1/agent-configs?include_archived=true")
 }
 
-func (c *Client) CreateAgentConfig(ctx context.Context, body any) (*AgentConfig, error) {
+func (c *Client) CreateAgentConfig(ctx context.Context, spec AgentSpec) (*AgentConfig, error) {
 	var out AgentConfig
-	if err := c.do(ctx, http.MethodPost, "/v1/agent-configs", body, &out); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/v1/agent-configs", spec, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// UpdateAgentConfig replaces the fields present in body. body should carry
-// the version it was planned against, so a concurrent edit answers 409.
-func (c *Client) UpdateAgentConfig(ctx context.Context, id string, body any) (*AgentConfig, error) {
+func (c *Client) UpdateAgentConfig(ctx context.Context, id string, spec AgentSpec, version int) (*AgentConfig, error) {
 	var out AgentConfig
-	if err := c.do(ctx, http.MethodPost, "/v1/agent-configs/"+url.PathEscape(id), body, &out); err != nil {
+	body := struct {
+		AgentSpec
+		ExpectedVersion int `json:"expected_version"`
+	}{spec, version}
+	if err := c.do(ctx, http.MethodPut, "/v1/agent-configs/"+url.PathEscape(id), body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// ListSkills reads every page of the caller's skills, each at its latest
-// version.
+func (c *Client) ArchiveAgentConfig(ctx context.Context, id string) error {
+	var out AgentConfig
+	if err := c.do(ctx, http.MethodPost, "/v1/agent-configs/"+url.PathEscape(id)+"/archive", nil, &out); err != nil {
+		return err
+	}
+	if out.ID != id || out.ArchivedAt == "" {
+		return fmt.Errorf("Cloud did not confirm archival of %s", id)
+	}
+	return nil
+}
+
 func (c *Client) ListSkills(ctx context.Context) ([]Skill, error) {
-	var all []Skill
-	after := ""
-	for {
-		q := url.Values{"limit": {"100"}}
-		if after != "" {
-			q.Set("after", after)
-		}
-		var page struct {
-			Data    []Skill `json:"data"`
-			HasMore bool    `json:"hasMore"`
-			LastID  string  `json:"lastId"`
-		}
-		if err := c.do(ctx, http.MethodGet, "/v1/skills?"+q.Encode(), nil, &page); err != nil {
-			return nil, err
-		}
-		all = append(all, page.Data...)
-		if !page.HasMore || page.LastID == "" {
-			return all, nil
-		}
-		after = page.LastID
-	}
+	return list[Skill](ctx, c, "/v1/skills")
 }
 
-// CreateSkill uploads archive, the gzipped tar of a skill folder's
-// contents, as a new skill at version 1. The API reads the skill's name
-// and description from the SKILL.md in the archive. A name is not unique:
-// uploading one that is in use makes a second skill, not a new version.
 func (c *Client) CreateSkill(ctx context.Context, archive []byte) (*Skill, error) {
 	var out Skill
-	if err := c.send(ctx, http.MethodPost, "/v1/skills", archiveType, archive, &out); err != nil {
+	if err := c.send(ctx, http.MethodPost, "/v1/skills", "application/zip", archive, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// UpdateSkill uploads archive as the next version of the skill id. The
-// API always adds a version, even for the bytes it already holds, and
-// answers 409 when the archive's SKILL.md gives another name than the
-// skill has.
-func (c *Client) UpdateSkill(ctx context.Context, id string, archive []byte) (*Skill, error) {
-	var out Skill
-	if err := c.send(ctx, http.MethodPost, "/v1/skills/"+url.PathEscape(id), archiveType, archive, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+func (c *Client) DeleteSkill(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/skills/"+url.PathEscape(id), nil, nil)
 }
-
-// archiveType is the Content-Type of a skill upload. The API takes the
-// body as it comes and does not look at the type.
-const archiveType = "application/gzip"
 
 // do sends body as JSON, or no body when it is nil.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
@@ -231,12 +228,14 @@ func ParseError(status int, raw []byte) error {
 	var env struct {
 		Error struct {
 			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
 			Message string `json:"message"`
 		} `json:"error"`
 		RequestID string `json:"request_id"`
 	}
 	if json.Unmarshal(raw, &env) == nil && env.Error.Message != "" {
-		return &APIError{Status: status, Type: env.Error.Type, Message: env.Error.Message, RequestID: env.RequestID}
+		return &APIError{Status: status, Type: env.Error.Type, Code: env.Error.Code, Param: env.Error.Param, Message: env.Error.Message, RequestID: env.RequestID}
 	}
 	msg := strings.TrimSpace(string(raw))
 	if msg == "" {

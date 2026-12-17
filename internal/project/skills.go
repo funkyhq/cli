@@ -1,21 +1,18 @@
 package project
 
 import (
-	"archive/tar"
+	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
@@ -34,9 +31,11 @@ var skillNameRE = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 const maxSkillName = 64
 
-// The API's limit on a skill's description. It counts as JavaScript
-// does, in UTF-16 code units.
-const maxSkillDescription = 1024
+const (
+	maxSkillDescription = 1024
+	MaxSkillBytes       = 2 << 20
+	MaxSkillFiles       = 256
+)
 
 // Skill is one skills/<name>/ folder, packed the way the API takes it.
 type Skill struct {
@@ -44,14 +43,11 @@ type Skill struct {
 	Name string
 	// Dir is the path the skill was read from.
 	Dir string
-	// Archive is the gzipped tar of the folder's contents, SKILL.md at
-	// its top level: the body of an upload.
-	Archive []byte
-	// Digest is the SHA-256 of Archive in lowercase hex, which is what
-	// the API reports as a stored skill version's `archive`. Equal
-	// digests mean the stored version holds these files; see packSkill
-	// for when unchanged files give an unchanged digest.
-	Digest string
+	// The local ZIP hash stays independent of Cloud's normalized ZIP.
+	Archive   []byte
+	Digest    string
+	FileCount int
+	SizeBytes int
 }
 
 // LoadSkills reads every folder directly under root/skills, sorted by
@@ -89,9 +85,9 @@ func LoadSkills(root string) ([]Skill, error) {
 }
 
 func loadSkill(dir, name string) (Skill, error) {
-	if len(name) > maxSkillName || !skillNameRE.MatchString(name) {
+	if name == "synced" || len(name) > maxSkillName || !skillNameRE.MatchString(name) {
 		return Skill{}, fmt.Errorf(
-			"%s: a skill's folder name must be 1-64 characters: lowercase letters, digits and single hyphens", dir)
+			"%s: a skill's folder name must be 1-64 characters: lowercase letters, digits and single hyphens (synced is reserved)", dir)
 	}
 	skillFile := filepath.Join(dir, SkillFile)
 	raw, err := os.ReadFile(skillFile)
@@ -101,8 +97,7 @@ func loadSkill(dir, name string) (Skill, error) {
 	if err != nil {
 		return Skill{}, err
 	}
-	// The API names a skill from its SKILL.md, and apply finds the skill
-	// a folder manages by that name, so the two must agree.
+	// Agents refer to folders locally. Cloud derives each skill name from SKILL.md.
 	declared, err := readSkillMD(raw)
 	if err != nil {
 		return Skill{}, fmt.Errorf("%s: %w", skillFile, err)
@@ -110,30 +105,20 @@ func loadSkill(dir, name string) (Skill, error) {
 	if declared != name {
 		return Skill{}, fmt.Errorf("%s: name %q must match the folder's name, %q", skillFile, declared, name)
 	}
-	archive, err := packSkill(dir)
+	skill := Skill{Name: name, Dir: dir}
+	err = skill.pack()
 	if err != nil {
 		return Skill{}, err
 	}
-	sum := sha256.Sum256(archive)
-	return Skill{Name: name, Dir: dir, Archive: archive, Digest: hex.EncodeToString(sum[:])}, nil
+	sum := sha256.Sum256(skill.Archive)
+	skill.Digest = hex.EncodeToString(sum[:])
+	return skill, nil
 }
 
 // frontmatterRE matches a SKILL.md's frontmatter: the YAML between its
 // first line, ---, and the next line that is ---.
-var frontmatterRE = regexp.MustCompile(`\A---[ \t]*\r?\n((?s:.*?)\r?\n)?---[ \t]*(\r?\n|\z)`)
+var frontmatterRE = regexp.MustCompile(`\A---\r?\n((?s:.*?)\r?\n)?---(\r?\n|\z)`)
 
-// readSkillMD checks a SKILL.md the way the API does on upload, and
-// returns the name it gives. The API refuses a bad upload whatever is
-// checked here; this is so that a bad SKILL.md stops apply before the
-// plan, not halfway through uploading.
-//
-// A file the API takes should not be refused here, so of a value this
-// refuses only what the API is sure to: where the two YAML readers could
-// disagree on what a value is (42, true, 2026-12-10), the API is left to
-// decide. One gap is known. The name has to be read here, so frontmatter
-// this YAML reader cannot parse is an error even where the API's reader
-// can: seen for \/ in a double-quoted string and for a raw control
-// character.
 func readSkillMD(skillMD []byte) (name string, err error) {
 	if !utf8.Valid(skillMD) {
 		return "", errors.New("is not UTF-8 text")
@@ -144,6 +129,9 @@ func readSkillMD(skillMD []byte) (name string, err error) {
 	if match == nil {
 		return "", errors.New("must start with frontmatter: a --- line, name and description, a --- line")
 	}
+	if len(match[1]) > 16384 {
+		return "", errors.New("frontmatter must be at most 16384 bytes")
+	}
 	var front struct {
 		Name        yaml.Node `yaml:"name"`
 		Description yaml.Node `yaml:"description"`
@@ -152,40 +140,28 @@ func readSkillMD(skillMD []byte) (name string, err error) {
 		return "", fmt.Errorf("frontmatter is not valid YAML: %w", err)
 	}
 
-	nameNode := resolved(&front.Name)
+	nameNode := &front.Name
 	if isNull(nameNode) {
 		return "", errors.New("frontmatter has no name")
 	}
-	if nameNode.Kind != yaml.ScalarNode {
+	if nameNode.Kind != yaml.ScalarNode || nameNode.Anchor != "" || nameNode.ShortTag() != "!!str" {
 		return "", errors.New("name must be text")
 	}
 
-	description := resolved(&front.Description)
+	description := &front.Description
 	switch {
 	case isNull(description):
 		return "", errors.New("frontmatter has no description")
-	case description.Kind != yaml.ScalarNode:
+	case description.Kind != yaml.ScalarNode || description.Anchor != "" || description.ShortTag() != "!!str" || strings.ContainsRune(description.Value, 0):
 		return "", errors.New("description must be text")
-	case description.ShortTag() == "!!str":
-		// A folded or literal YAML block ends in a line break that is
-		// the syntax's, not the author's.
-		text := strings.TrimFunc(description.Value, isJSSpace)
-		if text == "" {
-			return "", errors.New("description must not be blank")
-		}
-		if n := len(utf16.Encode([]rune(text))); n > maxSkillDescription {
-			return "", fmt.Errorf("description is %d characters; at most %d", n, maxSkillDescription)
-		}
+	}
+	if strings.TrimSpace(description.Value) == "" {
+		return "", errors.New("description must not be blank")
+	}
+	if n := utf8.RuneCountInString(description.Value); n > maxSkillDescription {
+		return "", fmt.Errorf("description is %d characters; at most %d", n, maxSkillDescription)
 	}
 	return nameNode.Value, nil
-}
-
-// resolved is the node an alias (*anchor) stands for, or n itself.
-func resolved(n *yaml.Node) *yaml.Node {
-	if n.Kind == yaml.AliasNode && n.Alias != nil {
-		return n.Alias
-	}
-	return n
 }
 
 // isNull reports a field that is missing, or given as nothing (empty, ~
@@ -194,92 +170,65 @@ func isNull(n *yaml.Node) bool {
 	return n.Kind == 0 || (n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null")
 }
 
-// isJSSpace reports what JavaScript's trim removes, which is how the API
-// trims a description: Unicode's space separators, the ASCII controls
-// below, the two Unicode line breaks and the byte order mark.
-func isJSSpace(r rune) bool {
-	switch r {
-	case '\t', '\n', '\v', '\f', '\r', 0x2028, 0x2029, 0xFEFF:
-		return true
-	}
-	return unicode.Is(unicode.Zs, r)
-}
-
-// packTime is the modification time every packed file is given. Any
-// fixed time would do, but not one before 1980: files unpack with this
-// time, and zip, which a skill's script may well use, cannot store an
-// earlier one.
-var packTime = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-
-// packSkill is the gzipped tar of dir's contents. One build of the CLI
-// packs the same files to the same bytes on any machine and at any time:
-// entries go in a fixed order, and nothing of the machine is recorded (no
-// owner, and packTime for every modification time). Of a file's mode only "executable or
-// not" is kept, which is what git keeps, so a script stays runnable in
-// the sandbox and a checkout's umask changes nothing.
-//
-// Another build of the CLI may compress the same files to other bytes
-// (Go's compressor is free to change between releases), so the digest
-// can change once across an upgrade with no file changed.
-func packSkill(dir string) ([]byte, error) {
+// ZIP Store plus fixed permissions gives the same bytes on every checkout.
+func (s *Skill) pack() error {
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-
-	// WalkDir visits a directory's entries in lexical order, so the
-	// order of entries depends on the names alone.
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	zw := zip.NewWriter(&buf)
+	err := filepath.WalkDir(s.Dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		// Folders are not written: unpacking a file makes the folders
-		// above it. Finder's .DS_Store is never part of a skill.
 		if d.IsDir() || d.Name() == ".DS_Store" {
 			return nil
 		}
-		if !d.Type().IsRegular() {
-			what := "not a plain file"
-			if d.Type()&fs.ModeSymlink != 0 {
-				what = "a symlink"
-			}
-			return fmt.Errorf("%s is %s: a skill holds only plain files and folders", path, what)
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symlink: a skill holds only plain files and folders", path)
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(dir, path)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a plain file", path)
+		}
+		rel, err := filepath.Rel(s.Dir, path)
 		if err != nil {
 			return err
 		}
-		body, err := os.ReadFile(path)
+		header := &zip.FileHeader{Name: filepath.ToSlash(rel), Method: zip.Store}
+		header.SetMode(0644)
+		if info.Mode()&0111 != 0 {
+			header.SetMode(0755)
+		}
+		s.FileCount++
+		if s.FileCount > MaxSkillFiles {
+			return fmt.Errorf("%s exceeds 256 files", s.Dir)
+		}
+		dst, err := zw.CreateHeader(header)
 		if err != nil {
 			return err
 		}
-		mode := int64(0o644)
-		if info.Mode().Perm()&0o111 != 0 {
-			mode = 0o755
+		src, err := os.Open(path)
+		if err != nil {
+			return err
 		}
-		if err := tw.WriteHeader(&tar.Header{
-			Typeflag: tar.TypeReg,
-			Name:     filepath.ToSlash(rel),
-			Mode:     mode,
-			Size:     int64(len(body)),
-			ModTime:  packTime,
-		}); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+		defer src.Close()
+		n, err := io.Copy(dst, io.LimitReader(src, int64(MaxSkillBytes-s.SizeBytes)+1))
+		if err != nil {
+			return err
 		}
-		_, err = tw.Write(body)
-		return err
+		s.SizeBytes += int(n)
+		if s.SizeBytes > MaxSkillBytes {
+			return fmt.Errorf("%s exceeds 2 MiB", s.Dir)
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := tw.Close(); err != nil {
-		return nil, err
+	if err := zw.Close(); err != nil {
+		return err
 	}
-	if err := gz.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	s.Archive = buf.Bytes()
+	return nil
 }

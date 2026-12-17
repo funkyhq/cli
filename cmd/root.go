@@ -3,12 +3,14 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/funkyhq/cli/internal/apply"
 	"github.com/funkyhq/cli/internal/auth"
 	"github.com/funkyhq/cli/internal/funky"
 )
@@ -17,16 +19,15 @@ import (
 var rootCmd = &cobra.Command{
 	Use:   "funky",
 	Short: "Manage Funky agents as code",
-	Long: `funky manages Funky agent configs from YAML files, like Terraform manages
-infrastructure: describe each agent in agents/<name>.yaml, then run
-` + "`funky apply`" + ` to create or update them in Funky.
+	Long: `Describe agents in agents/*.yaml and keep their skills in skills/.
+Commit funky-lock.json to share the same Cloud IDs with your team.
 
-  funky login    log in to Funky Cloud in your browser
-  funky init     create the project structure (an agents/ folder)
-  funky apply    create or update the agent configs in agents/
+  funky init              create the agents/ folder
+  funky apply --dry-run   preview changes
+  funky apply             review and apply changes
 
-In CI, set FUNKY_API_KEY to a key from https://platform.funky.dev/api-keys
-instead of logging in; it takes precedence over a login.`,
+Set FUNKY_API_KEY to a project key from https://console.funky.dev.
+It takes precedence over a saved login.`,
 	Version:      buildVersion(),
 	SilenceUsage: true,
 }
@@ -59,21 +60,33 @@ func apiKey() string { return strings.TrimSpace(os.Getenv("FUNKY_API_KEY")) }
 
 // newClient builds an API client from FUNKY_API_KEY or, failing that, the
 // saved login. target names the project it acts on, for the plan header.
-func newClient() (client *funky.Client, target string, err error) {
+func newClient() (client *funky.Client, target string, origin apply.Origin, err error) {
 	ep := auth.EndpointsFromEnv()
+	// This URL is displayed in the plan and committed in the lockfile.
+	u, err := url.Parse(ep.API)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, "", origin, errors.New("set FUNKY_API_URL to an HTTP(S) base URL without credentials, query or fragment")
+	}
+	origin.BaseURL = ep.API
 	suffix := ""
 	if ep.API != auth.DefaultAPIURL {
 		suffix = " at " + ep.API
 	}
 	if key := apiKey(); key != "" {
-		return funky.NewClient(ep.API, funky.StaticToken(key)), "the FUNKY_API_KEY project" + suffix, nil
+		return funky.NewClient(ep.API, funky.StaticToken(key)), "the FUNKY_API_KEY project" + suffix, origin, nil
+	}
+	if ep.API == auth.DefaultAPIURL && ep.Console == auth.DefaultConsoleURL {
+		return nil, "", origin, errors.New("Cloud requires a project API key. Set FUNKY_API_KEY from https://console.funky.dev")
 	}
 	session, err := loadSession(ep)
 	if err != nil {
-		return nil, "", err
+		return nil, "", origin, err
 	}
+	origin.ProjectID = session.Project.ID
+	origin.OrganizationID = session.Org.ID
 	tokens := &auth.TokenSource{Console: auth.NewConsole(ep.Console), Credential: session.Credential}
-	return funky.NewClient(ep.API, tokens), session.Target() + suffix, nil
+	return funky.NewClient(ep.API, tokens), session.Target() + suffix, origin, nil
 }
 
 // loadSession is the saved login for ep's console, or a hint to log in.

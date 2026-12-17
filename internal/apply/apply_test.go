@@ -1,301 +1,377 @@
 package apply
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/funkyhq/cli/internal/funky"
 	"github.com/funkyhq/cli/internal/project"
 )
 
-// fakeAPI is an in-memory /v1/agent-configs with the real API's update
-// semantics: partial replacement, a version bump per update, and 409 on a
-// stale version. Its /v1/skills is in skills_test.go.
-type fakeAPI struct {
-	mu      sync.Mutex
-	configs []map[string]any
-	updates []map[string]any
-	pageLen int
-
-	skills        []funky.Skill
-	skillRequests []string
-	// createBodies is each agent config create as it was sent.
-	createBodies []string
+// cloud only accepts full replacements with a matching expected version.
+// There are no name lookups and every skill upload gets a new ID.
+type cloud struct {
+	agents       []funky.AgentConfig
+	skills       []funky.Skill
+	writes       []string
+	fail         string
+	disconnected bool
 }
 
-func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer test-key" {
-		w.WriteHeader(401)
-		fmt.Fprint(w, `{"type":"error","error":{"type":"authentication_error","message":"invalid or missing credential"}}`)
-		return
+func (c *cloud) ListAgentConfigs(context.Context) ([]funky.AgentConfig, error) { return c.agents, nil }
+func (c *cloud) ListSkills(context.Context) ([]funky.Skill, error)             { return c.skills, nil }
+func (c *cloud) ListHarnesses(context.Context) ([]funky.Harness, error) {
+	h := funky.Harness{ID: "claude-code", Connected: !c.disconnected, BYOKProviders: []string{"anthropic"}}
+	h.Models = append(h.Models, funky.HarnessModel{ID: "claude-haiku-5-5"})
+	return []funky.Harness{h}, nil
+}
+func (c *cloud) CreateAgentConfig(ctx context.Context, a funky.AgentSpec) (*funky.AgentConfig, error) {
+	if a.Name == c.fail {
+		return nil, errors.New("create failed")
 	}
-	raw, _ := io.ReadAll(r.Body)
-	if strings.HasPrefix(r.URL.Path, "/v1/skills") {
-		f.serveSkills(w, r, raw)
-		return
+	cfg := funky.AgentConfig{AgentSpec: a, ID: fmt.Sprintf("agent_%d", len(c.agents)+1), Version: 1}
+	c.agents = append(c.agents, cfg)
+	c.writes = append(c.writes, cfg.ID)
+	return &cfg, nil
+}
+func (c *cloud) UpdateAgentConfig(ctx context.Context, id string, a funky.AgentSpec, v int) (*funky.AgentConfig, error) {
+	for i, cfg := range c.agents {
+		if cfg.ID != id {
+			continue
+		}
+		if cfg.Version != v {
+			return nil, &funky.APIError{Status: 409, Code: "agent_config_version_conflict", Param: "expected_version", Message: "review again"}
+		}
+		cfg.AgentSpec = a
+		cfg.Version++
+		c.agents[i] = cfg
+		c.writes = append(c.writes, id)
+		return &cfg, nil
 	}
-	var body map[string]any
-	json.NewDecoder(bytes.NewReader(raw)).Decode(&body)
-	switch {
-	case r.Method == "GET" && r.URL.Path == "/v1/agent-configs":
-		start := 0
-		if after := r.URL.Query().Get("after"); after != "" {
-			for i, c := range f.configs {
-				if c["id"] == after {
-					start = i + 1
-				}
-			}
-		}
-		end := min(start+f.pageLen, len(f.configs))
-		page := map[string]any{"data": f.configs[start:end], "hasMore": end < len(f.configs)}
-		if end > start {
-			page["lastId"] = f.configs[end-1]["id"]
-		}
-		json.NewEncoder(w).Encode(page)
-	case r.Method == "POST" && r.URL.Path == "/v1/agent-configs":
-		for _, field := range []string{"inference", "systemPrompt", "network", "packages", "credentials", "setupCommands", "resources"} {
-			if _, ok := body[field]; !ok {
-				w.WriteHeader(400)
-				fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":"%s: required"}}`, field)
-				return
-			}
-		}
-		if !f.skillsExist(w, body) {
-			return
-		}
-		f.createBodies = append(f.createBodies, string(raw))
-		// As the real API does: a config always has skills, if none.
-		if _, ok := body["skills"]; !ok {
-			body["skills"] = []any{}
-		}
-		body["id"] = fmt.Sprintf("ac_%d", len(f.configs)+1)
-		body["version"] = 1
-		f.configs = append(f.configs, body)
-		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(body)
-	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/agent-configs/"):
-		id := strings.TrimPrefix(r.URL.Path, "/v1/agent-configs/")
-		for _, c := range f.configs {
-			if c["id"] != id {
-				continue
-			}
-			if v, ok := body["version"]; ok && v != float64(c["version"].(int)) {
-				w.WriteHeader(409)
-				fmt.Fprint(w, `{"type":"error","error":{"type":"conflict_error","message":"stale version"}}`)
-				return
-			}
-			if !f.skillsExist(w, body) {
-				return
-			}
-			f.updates = append(f.updates, body)
-			for k, v := range body {
-				if k != "version" {
-					c[k] = v
-				}
-			}
-			c["version"] = c["version"].(int) + 1
-			json.NewEncoder(w).Encode(c)
-			return
-		}
-		w.WriteHeader(404)
-	default:
-		w.WriteHeader(404)
-	}
+	return nil, errors.New("no such agent")
+}
+func (c *cloud) CreateSkill(ctx context.Context, raw []byte) (*funky.Skill, error) {
+	skill := funky.Skill{ID: fmt.Sprintf("skill_%032d", len(c.skills)+1), Name: "report", SHA256: "normalized-by-server"}
+	c.skills = append(c.skills, skill)
+	c.writes = append(c.writes, skill.ID)
+	return &skill, nil
 }
 
-// skillsExist answers 400, as the real API does, when body names a
-// skill that is not there.
-func (f *fakeAPI) skillsExist(w http.ResponseWriter, body map[string]any) bool {
-	refs, _ := body["skills"].([]any)
-	for _, ref := range refs {
-		id, _ := ref.(map[string]any)["skillId"].(string)
-		found := false
-		for _, s := range f.skills {
-			found = found || s.ID == id
-		}
-		if !found {
-			w.WriteHeader(400)
-			fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":"unknown skill: %s"}}`, id)
-			return false
+func (c *cloud) ArchiveAgentConfig(ctx context.Context, id string) error {
+	for i, a := range c.agents {
+		if a.ID == id {
+			c.agents[i].ArchivedAt = "2026-12-16T01:00:00Z"
+			c.writes = append(c.writes, "archive "+id)
+			return nil
 		}
 	}
-	return true
+	return errors.New("no such agent")
 }
 
-func setup(t *testing.T, files map[string]string) (*fakeAPI, *funky.Client, string) {
+func (c *cloud) DeleteSkill(ctx context.Context, id string) error {
+	for _, a := range c.agents {
+		if a.ArchivedAt == "" && slices.Contains(a.SkillIDs, id) {
+			return errors.New("skill in use")
+		}
+	}
+	c.skills = slices.DeleteFunc(c.skills, func(s funky.Skill) bool { return s.ID == id })
+	c.writes = append(c.writes, "delete "+id)
+	return nil
+}
+
+const basic = "harness: claude-code\nmodel: claude-haiku-5-5\n"
+
+func write(t *testing.T, root, file, body string) {
 	t.Helper()
+	path := filepath.Join(root, file)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+func read(t *testing.T, root, file string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+var origin = Origin{BaseURL: "https://api.test", OrganizationID: "org", ProjectID: "project"}
+
+func lockFor(t *testing.T, root string) *Lock {
+	t.Helper()
+	l, err := ReadLock(filepath.Join(root, DefaultLockFile), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+func (c *cloud) plan(t *testing.T, root string, force bool) (*Plan, error) {
+	t.Helper()
+	a, err := project.LoadAgents(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := project.LoadSkills(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Build(t.Context(), c, lockFor(t, root), a, s, Options{Force: force})
+}
+
+func (c *cloud) run(t *testing.T, root string, force bool, want ...Action) *Plan {
+	t.Helper()
+	p, err := c.plan(t, root, force)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actions []Action
+	for _, ch := range p.Changes {
+		actions = append(actions, ch.Action)
+	}
+	if !slices.Equal(actions, want) {
+		t.Fatalf("actions = %v want %v; plan: %+v", actions, want, p.Changes)
+	}
+	if err := p.Execute(t.Context(), c, func(Change) {}); err != nil {
+		t.Fatal(err, p.Conflicts)
+	}
+	return p
+}
+
+func TestDuplicateNamesBoundByPathAcrossCheckouts(t *testing.T) {
 	root := t.TempDir()
-	project.Init(root)
-	for name, body := range files {
-		os.WriteFile(filepath.Join(root, project.AgentsDir, name), []byte(body), 0o644)
+	c := &cloud{}
+	const body = basic + "name: Reviewer\nsystem_prompt: private instructions\n"
+	const a, b = "agents/api.yaml", "agents/web.yml"
+	write(t, root, a, body)
+	write(t, root, b, body)
+	// A remote agent made in the console has no binding, even with the same name.
+	c.agents = []funky.AgentConfig{{ID: "foreign", Version: 3, AgentSpec: funky.AgentSpec{Name: "Reviewer"}}}
+	c.run(t, root, false, Create, Create)
+	saved := read(t, root, DefaultLockFile)
+	if strings.Contains(saved, "private instructions") {
+		t.Fatal("prompt leaked to lockfile")
 	}
-	api := &fakeAPI{pageLen: 1} // one per page exercises pagination
-	srv := httptest.NewServer(api)
-	t.Cleanup(srv.Close)
-	return api, funky.NewClient(srv.URL+"/", funky.StaticToken("test-key")), root
+	clone := t.TempDir()
+	for _, file := range []string{a, b, DefaultLockFile} {
+		write(t, clone, file, read(t, root, file))
+	}
+	c.run(t, clone, false, Unchanged, Unchanged)
+	write(t, clone, a, basic+"name: API reviewer\n")
+	p := c.run(t, clone, false, Update, Unchanged)
+	if !strings.Contains(strings.Join(p.Changes[0].Diff, " "), "system_prompt: \"private instructions\" → null") {
+		t.Fatal(p.Changes[0].Diff)
+	}
+	if !slices.Equal(c.writes, []string{"agent_2", "agent_3", "agent_2"}) || c.agents[1].SystemPrompt != nil || c.agents[2].Version != 1 {
+		t.Fatal(c.writes, c.agents)
+	}
+	if err := os.Rename(filepath.Join(clone, b), filepath.Join(clone, "agents/moved.yml")); err != nil {
+		t.Fatal(err)
+	}
+	moved := c.run(t, clone, false, Unchanged, Create)
+	if len(moved.Warnings) != 1 || !strings.Contains(moved.Warnings[0], b) || len(lockFor(t, clone).Resources) != 3 {
+		t.Fatal(moved)
+	}
 }
 
-func run(t *testing.T, client *funky.Client, root string) []Change {
-	t.Helper()
-	agents, err := project.LoadAgents(root)
+func TestPlanKeepsPromptMarkupAndEscapesControlCharacters(t *testing.T) {
+	prompt := "<note>a < b && c > d</note>\n\x1b[31m"
+	before := funky.AgentSpec{SystemPrompt: &prompt}
+	after := funky.AgentSpec{SystemPrompt: new("x & y")}
+	got := diff(&before, after)
+	want := `system_prompt: "<note>a < b && c > d</note>\n\u001b[31m" → "x & y"`
+	if !slices.Equal(got, []string{want}) {
+		t.Fatalf("plan = %q, want %q", got, want)
+	}
+}
+
+func TestCancelReleasesGuardAndKeepsCompletedChanges(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "agents/a.yaml", basic)
+	write(t, root, "agents/b.yaml", basic)
+	c := &cloud{}
+	p, err := c.plan(t, root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	skillChanges := planSkills(t, client, root)
-	changes, err := Plan(context.Background(), client, agents, skillChanges)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = p.Execute(ctx, c, func(Change) { cancel() })
+	if !errors.Is(err, context.Canceled) || len(c.writes) != 1 {
+		t.Fatalf("cancellation returned %v after writes %v", err, c.writes)
+	}
+	c.run(t, root, false, Unchanged, Create)
+}
+
+func TestPartialApplyPersistsEverySuccess(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "agents/a.yaml", basic)
+	write(t, root, "agents/b.yaml", basic)
+	c := &cloud{fail: "b"}
+	p, err := c.plan(t, root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	skillResults, err := ApplySkills(context.Background(), client, skillChanges)
+	if err := p.Execute(t.Context(), c, func(Change) {}); err == nil || !strings.Contains(err.Error(), "b.yaml") {
+		t.Fatal(err)
+	}
+	if got := lockFor(t, root).Resources; len(got) != 1 || got["./agents/a.yaml"].ID != "agent_1" {
+		t.Fatal(got)
+	}
+	c.fail = ""
+	c.run(t, root, false, Unchanged, Create)
+	if len(c.writes) != 2 {
+		t.Fatal(c.writes)
+	}
+}
+
+func TestDriftAndForceStillCheckExpectedVersion(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "agents/a.yaml", basic)
+	c := &cloud{}
+	c.run(t, root, false, Create)
+	saved := read(t, root, DefaultLockFile)
+	c.agents[0].Name = "external"
+	c.agents[0].Version++
+	p, err := c.plan(t, root, false)
+	if err != nil || len(p.Conflicts) != 1 {
+		t.Fatal(p, err)
+	}
+	if err := p.Execute(t.Context(), c, func(Change) {}); err == nil {
+		t.Fatal("expected refusal")
+	}
+	p, err = c.plan(t, root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Apply(context.Background(), client, changes, skillResults); err != nil {
+	c.agents[0].Version++
+	err = p.Execute(t.Context(), c, func(Change) {})
+	var conflict *funky.APIError
+	if !errors.As(err, &conflict) || conflict.Status != 409 || read(t, root, DefaultLockFile) != saved {
 		t.Fatal(err)
 	}
-	return changes
-}
-
-func actions(changes []Change) string {
-	var s []string
-	for _, c := range changes {
-		s = append(s, c.Agent.Name+":"+string(c.Action))
+	c.run(t, root, true, Update)
+	if c.agents[0].Name != "a" || lockFor(t, root).Resources["./agents/a.yaml"].Version != 4 {
+		t.Fatal(c.agents)
 	}
-	return strings.Join(s, " ")
-}
-
-const researcher = `
-inference: {provider: anthropic, model: claude-sonnet-5, maxTokens: 2048}
-systemPrompt: research
-network: {type: allowlist, domains: []}
-metadata: {team: core}
-`
-
-func TestApplyIsIdempotentAndUpdatesOnlyChangedFields(t *testing.T) {
-	api, client, root := setup(t, map[string]string{
-		"researcher.yaml": researcher,
-		"reviewer.yaml":   strings.Replace(researcher, "research", "review", 1),
-	})
-
-	if got := actions(run(t, client, root)); got != "researcher:create reviewer:create" {
-		t.Fatalf("first apply = %s", got)
+	c.agents[0].Version++
+	c.run(t, root, false, Refresh)
+	if len(c.writes) != 2 || lockFor(t, root).Resources["./agents/a.yaml"].Version != 5 {
+		t.Fatal("expected only the saved version to change", c.writes)
 	}
-	// The allowlist's empty domains must survive omitempty.
-	if d, ok := api.configs[0]["network"].(map[string]any)["domains"]; !ok || len(d.([]any)) != 0 {
-		t.Fatalf("network = %v; want domains: []", api.configs[0]["network"])
+	c.run(t, root, false, Unchanged)
+	c.agents[0].ArchivedAt = "2026-12-16T01:00:00Z"
+	if p, err := c.plan(t, root, false); err != nil || len(p.Conflicts) != 1 {
+		t.Fatal(p, err)
 	}
-
-	if got := actions(run(t, client, root)); got != "researcher:unchanged reviewer:unchanged" {
-		t.Fatalf("second apply = %s; want no changes", got)
-	}
-
-	os.WriteFile(filepath.Join(root, "agents", "reviewer.yaml"),
-		[]byte(strings.Replace(researcher, "research", "review harder", 1)), 0o644)
-	changes := run(t, client, root)
-	if got := actions(changes); got != "researcher:unchanged reviewer:update" {
-		t.Fatalf("third apply = %s", got)
-	}
-	if strings.Join(changes[1].Fields, ",") != "systemPrompt" {
-		t.Errorf("fields = %v; want only systemPrompt", changes[1].Fields)
-	}
-	want := map[string]any{"systemPrompt": "review harder", "version": float64(1)}
-	if fmt.Sprint(api.updates) != fmt.Sprint([]map[string]any{want}) {
-		t.Errorf("update bodies = %v; want [%v]", api.updates, want)
-	}
-	if len(api.configs) != 2 || api.configs[1]["version"] != 2 {
-		t.Errorf("configs = %v; want 2 configs, reviewer at v2", api.configs)
+	c.run(t, root, true, Create)
+	if len(c.agents) != 2 || c.agents[0].ArchivedAt == "" {
+		t.Fatal(c.agents)
 	}
 }
 
-func TestApplySizesTheSandbox(t *testing.T) {
-	api, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
-
-	// No resources block creates with {}, the API's default size.
-	run(t, client, root)
-	if r, ok := api.configs[0]["resources"].(map[string]any); !ok || len(r) != 0 {
-		t.Fatalf("resources = %v; want {}", api.configs[0]["resources"])
+func TestValidateHarnessAndPreserveBilling(t *testing.T) {
+	root := t.TempDir()
+	c := &cloud{disconnected: true}
+	const path = "agents/a.yaml"
+	for body, why := range map[string]string{basic: "not connected", basic + "byok_provider: missing\n": "byok_provider", "harness: claude-code\nmodel: bad\n": "model", "harness: bad\nmodel: bad\n": "unknown harness"} {
+		write(t, root, path, body)
+		if _, err := c.plan(t, root, false); err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatal(err, why)
+		}
 	}
-
-	os.WriteFile(filepath.Join(root, "agents", "researcher.yaml"),
-		[]byte(researcher+"resources: {cpuCount: 4, memoryMB: 4096}\n"), 0o644)
-	changes := run(t, client, root)
-	if got := actions(changes); got != "researcher:update" || strings.Join(changes[0].Fields, ",") != "resources" {
-		t.Fatalf("apply = %s %v; want an update of resources only", got, changes[0].Fields)
+	write(t, root, path, basic+"byok_provider: anthropic\n")
+	c.run(t, root, false, Create)
+	write(t, root, path, basic+"system_prompt: Hello\n")
+	c.run(t, root, false, Update)
+	if *c.agents[0].BYOKProvider != "anthropic" {
+		t.Fatal("lost billing provider")
 	}
-	if got := fmt.Sprint(api.updates[0]["resources"]); got != "map[cpuCount:4 memoryMB:4096]" {
-		t.Errorf("resources sent = %s", got)
-	}
-	if got := actions(run(t, client, root)); got != "researcher:unchanged" {
-		t.Fatalf("re-apply = %s; want unchanged", got)
-	}
-
-	// Setting only memory leaves cpuCount out, back to its default.
-	os.WriteFile(filepath.Join(root, "agents", "researcher.yaml"),
-		[]byte(researcher+"resources: {memoryMB: 2048}\n"), 0o644)
-	run(t, client, root)
-	if got := fmt.Sprint(api.updates[1]["resources"]); got != "map[memoryMB:2048]" {
-		t.Errorf("resources sent = %s; want memoryMB only", got)
+	c.disconnected = false
+	write(t, root, path, basic+"byok_provider: null\n")
+	c.run(t, root, false, Update)
+	if c.agents[0].BYOKProvider != nil {
+		t.Fatal("explicit null should switch billing")
 	}
 }
 
-func TestPlanSkipsArchivedAndForeignConfigs(t *testing.T) {
-	api, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
-	api.configs = []map[string]any{
-		{"id": "old", "version": 3, "archivedAt": "2026-01-01T00:00:00Z", "metadata": map[string]any{project.NameKey: "researcher"}},
-		{"id": "console-made", "version": 1, "metadata": map[string]any{"name": "researcher"}},
-		{"id": "no-meta", "version": 1},
+func TestPruneOnlyRemovedBindingsAndCheckVersionAgain(t *testing.T) {
+	root := t.TempDir()
+	c := &cloud{}
+	write(t, root, "agents/a.yaml", basic+"skills: [report]\n")
+	write(t, root, folder, manifest)
+	c.run(t, root, false, Create, Create)
+	c.agents = append(c.agents, funky.AgentConfig{ID: "agent_other", Version: 1, AgentSpec: funky.AgentSpec{Name: "a"}})
+	c.writes = nil
+
+	plan := func(opts Options) *Plan {
+		t.Helper()
+		p, err := Build(t.Context(), c, lockFor(t, root), nil, nil, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
-	if got := actions(run(t, client, root)); got != "researcher:create" {
-		t.Fatalf("apply = %s; want a fresh create", got)
+	if p := plan(Options{}); len(p.Warnings) != 2 || len(p.Changes) != 0 {
+		t.Fatal(p)
+	}
+	exec := func(p *Plan) error { return p.Execute(t.Context(), c, func(Change) {}) }
+	p := plan(Options{Prune: true})
+	if len(p.Changes) != 2 || p.Changes[0].Action != Archive || p.Changes[1].Action != Delete {
+		t.Fatal(p)
+	}
+	c.agents[0].Version++
+	if err := exec(p); err == nil || len(c.writes) != 0 {
+		t.Fatal("archived an agent edited after planning", err)
+	}
+	if p := plan(Options{Prune: true}); len(p.Conflicts) != 1 || exec(p) == nil {
+		t.Fatal(p)
+	}
+	skillID := c.skills[0].ID
+	if err := exec(plan(Options{Prune: true, Force: true})); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.writes, []string{"archive agent_1", "delete " + skillID}) || len(lockFor(t, root).Resources) != 0 || c.agents[1].ArchivedAt != "" {
+		t.Fatal(c.writes, c.agents)
 	}
 }
 
-func TestPlanRejectsAmbiguousName(t *testing.T) {
-	api, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
-	meta := map[string]any{project.NameKey: "researcher"}
-	api.configs = []map[string]any{{"id": "a", "version": 1, "metadata": meta}, {"id": "b", "version": 1, "metadata": meta}}
-	agents, _ := project.LoadAgents(root)
-	_, err := Plan(context.Background(), client, agents, nil)
-	if err == nil || !strings.Contains(err.Error(), "a, b") {
-		t.Fatalf("err = %v; want both ids named", err)
-	}
-}
-
-func TestApplySurfacesConflict(t *testing.T) {
-	api, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
-	api.configs = []map[string]any{{"id": "ac_1", "version": 1, "metadata": map[string]any{project.NameKey: "researcher"}}}
-	agents, _ := project.LoadAgents(root)
-	changes, err := Plan(context.Background(), client, agents, nil)
+func TestPruneRefusesSkillStillListedByID(t *testing.T) {
+	root := t.TempDir()
+	c := &cloud{}
+	write(t, root, "agents/a.yaml", basic+"skills: [report]\n")
+	write(t, root, folder, manifest)
+	c.run(t, root, false, Create, Create)
+	write(t, root, "agents/a.yaml", basic+"skill_ids: ["+c.skills[0].ID+"]\n")
+	a, err := project.LoadAgents(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.configs[0]["version"] = 2 // someone edited it after the plan
-	_, err = Apply(context.Background(), client, changes, nil)
-	var apiErr *funky.APIError
-	if !errors.As(err, &apiErr) || apiErr.Status != 409 || apiErr.Type != "conflict_error" {
-		t.Fatalf("err = %v; want a 409 conflict_error", err)
+	p, err := Build(t.Context(), c, lockFor(t, root), a, nil, Options{Force: true, Prune: true})
+	if err != nil || len(p.Conflicts) != 1 || p.Execute(t.Context(), c, func(Change) {}) == nil {
+		t.Fatal(p, err)
 	}
-}
 
-func TestAuthErrorIsReadable(t *testing.T) {
-	_, client, root := setup(t, map[string]string{"researcher.yaml": researcher})
-	client.Auth = funky.StaticToken("wrong")
-	agents, _ := project.LoadAgents(root)
-	_, err := Plan(context.Background(), client, agents, nil)
-	if err == nil || !strings.Contains(err.Error(), "invalid or missing credential") {
-		t.Fatalf("err = %v", err)
+	// A console agent can also depend on this skill. Don't archive the
+	// managed agent before learning that the upload is still in use.
+	external := c.agents[0]
+	external.ID = "agent_console"
+	c.agents = append(c.agents, external)
+	p, err = Build(t.Context(), c, lockFor(t, root), nil, nil, Options{Prune: true})
+	if err != nil || len(p.Conflicts) != 1 || !strings.Contains(p.Conflicts[0], external.ID) || p.Execute(t.Context(), c, func(Change) {}) == nil {
+		t.Fatal(p, err)
+	}
+	if c.agents[0].ArchivedAt != "" {
+		t.Fatal("archived before checking external references")
 	}
 }

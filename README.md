@@ -1,17 +1,17 @@
 # funky
 
-Manage [Funky Cloud](https://platform.funky.dev) agents as code. Describe each agent in a YAML
-file and keep each skill in a folder, then `funky apply` creates or updates them — like
-Terraform, for agent configs and skills.
+Keep Funky Cloud agents in YAML and skills in folders. Run `funky apply` to review a plan and
+apply it. Commit `funky-lock.json` alongside your files so collaborators and CI update the same
+Cloud resources.
 
 ## Install
 
 ```bash
-npm install -g @funky-dev/cli    # or, without installing: npx @funky-dev/cli login
+npm install -g @funky-dev/cli
 ```
 
-Or download a binary for macOS, Linux or Windows from the
-[latest release](https://github.com/funkyhq/cli/releases/latest), or, with Go installed:
+You can also download a binary for macOS, Linux or Windows from the
+[latest release](https://github.com/funkyhq/cli/releases/latest), or use Go.
 
 ```bash
 go install github.com/funkyhq/cli/cmd/funky@latest
@@ -21,122 +21,137 @@ go install github.com/funkyhq/cli/cmd/funky@latest
 
 ## Quick start
 
-```bash
-funky login      # opens your browser: sign in, pick a project, approve this machine
-funky init       # creates agents/
-$EDITOR agents/researcher.yaml
-funky apply      # shows the plan, asks, then creates or updates
-```
+In the [Cloud console](https://console.funky.dev), choose the project and connect a harness under
+**Agents → Access tokens**. Set `FUNKY_API_KEY` in your environment to the project's Funky API key.
+Keep it out of Git. The new Cloud API requires a project key. The existing browser commands
+(`funky login`, `whoami` and `logout`) still work with the legacy CLI login service. A project key
+takes precedence over any saved login.
 
-## Agent files
-
-One file per agent config in `agents/`. The fields are the API's agent config fields:
+From the repository root, run `funky init` to create `agents/`. Save this as `agents/reviewer.yaml`
+if your project has Codex connected.
 
 ```yaml
-# agents/researcher.yaml
-inference:
-  provider: anthropic
-  model: claude-sonnet-5
-  maxTokens: 2048
-systemPrompt: You are an autonomous agent in a fresh Linux sandbox.
-network:
-  type: allowlist
-  domains: [github.com]
-packages:
-  pip: [pandas==2.2.0]
-setupCommands: []
-credentials: []
-resources: { cpuCount: 4, memoryMB: 4096 }
-skills: [pr-summary]
-metadata: { team: research }
+harness: codex
+model: gpt-6.2-sol
+system_prompt: |
+  Review the changes for regressions.
+  Include the file and line number for each finding.
 ```
 
-`inference`, `systemPrompt` and `network` are required; the rest default to empty.
-`resources` sizes the agent's sandbox in vCPUs and MiB of memory; a field left out is the
-default, 2 vCPUs and 1024 MiB. `skills` lists the [skills](#skills) the agent has, by folder
-name.
+```bash
+funky apply --dry-run
+funky apply
+git add agents/reviewer.yaml funky-lock.json
+```
 
-An agent is named by its file name, or by a `name:` field. The name is stored in the config's
-metadata as `funky.dev/name`, which is how the next `apply` finds the config to update.
+Type `yes` after reviewing the plan. The first apply creates an agent named `reviewer` at version 1.
+Edit its prompt and reapply to update the same ID. Applying the same configuration again leaves its
+version unchanged.
 
-`funky apply`:
+## Agent YAML
 
-- creates configs for new files, updates configs whose file changed (sending only the changed
-  fields, so each apply adds at most one version), and leaves the rest alone;
-- pins each update to the version it planned against, so a config edited elsewhere in the
-  meantime fails with a conflict instead of being overwritten;
-- never archives anything: removing a file leaves its config in place.
+Each `.yaml` or `.yml` file directly inside `agents/` defines one agent. Only `harness` and `model`
+are required. The CLI checks them against the project's `GET /v1/harnesses` response.
 
-Flags: `--dry-run` shows the plan only; `--auto-approve` skips the confirmation.
+```yaml
+# agents/api.yaml
+name: Code reviewer
+harness: claude-code
+model: claude-haiku-5-5
+byok_provider: anthropic
+system_prompt: |
+  Review API changes for backward compatibility.
+network:
+  type: limited
+  allowed_hosts: [github.com, "*.githubusercontent.com"]
+packages:
+  pip: [ruff]
+  npm: ["@types/node@22.0.0"]
+skills: [pr-summary]
+```
+
+Updates replace the entire configuration. Review the plan for fields that will be cleared.
+
+| Field | Behavior |
+| --- | --- |
+| `name` | Defaults to the filename without its extension. Display names may repeat. |
+| `system_prompt` | Extra instructions for new sessions, up to 16,384 UTF-8 bytes including whitespace. Omit it, set it to `null`, or leave it blank to clear it. |
+| `byok_provider` | `anthropic` selects the project's Anthropic key for Claude Code. `null` selects a subscription. Omitting the field preserves the current choice on the same harness and defaults to a subscription on creation or a harness change. |
+| `network` | Defaults to `{type: limited, allowed_hosts: []}`, allowing only the harness's own endpoints. List DNS names for extra HTTPS access, or use `{type: unrestricted}`. |
+| `packages` | Lists of public `pip` and `npm` names or exact versions. Both default to empty lists. |
+| `skills` and `skill_ids` | Local folder names and existing Cloud upload IDs. Omitting both detaches all skills. |
+
+**Migrating from the old CLI.** Move the model out of `inference`, choose a matching `harness`,
+rename `systemPrompt` to `system_prompt`, and replace `allowlist` and `domains` with `limited` and
+`allowed_hosts`. Remove unsupported fields such as `metadata`, `setupCommands`, `credentials` and
+`resources`. Unknown fields fail before the CLI contacts Cloud. Review the first plan carefully.
+Old name metadata does not link a file to an existing Cloud agent.
+
+## How the lockfile works
+
+The lockfile maps each path, such as `./agents/api.yaml`, to its Cloud ID, a content hash, and for
+agents the last applied version. It also records the API URL and any known organization and
+project IDs. It contains no API key or prompt text. The plan itself **does** show prompts.
+
+- A new path always creates a new resource, even if a console agent has the same display name.
+  To rename an agent while keeping its ID, change `name` in place. Moving a file creates a new
+  resource. Restore a lost lockfile from Git before applying.
+- A missing path produces a warning. The resource and binding stay in place. Review
+  `funky apply --prune --dry-run` before using `--prune`. Pruning permanently archives affected
+  agents, disconnects their Linear integrations and deletes tracked skill uploads that are no
+  longer declared. Cloud refuses to delete a skill that an active agent still uses.
+- If Cloud already matches the YAML but the saved version is stale, apply refreshes only the
+  lockfile. If an external edit conflicts with the YAML or the agent was archived, apply stops.
+  Review `funky apply --dry-run` and reconcile the YAML. Use `--force` to overwrite external edits
+  or create a replacement. Updates always send `expected_version`, including with `--force`.
+  A concurrent edit causes a conflict. Cloud has no conditional archive, so the CLI rechecks
+  the version immediately before archiving.
+- Use one lockfile per project, for example `funky apply --lock-file funky-lock.staging.json`.
+  Cloud does not expose a project ID for API keys. With a nonempty lockfile the CLI requires
+  at least one recorded ID to be visible in that project, even with `--force`. If all tracked
+  IDs are gone, verify the project before starting a new lockfile.
+
+## Running in CI
+
+Use `funky apply --dry-run .` from the project root for previews. It includes new files, reports
+conflicts and exits successfully without writing. Invalid YAML and API errors still fail.
+
+If CI applies changes, **commit and push the updated `funky-lock.json` after every apply**, even
+when a later step fails. Each completed change is saved immediately. Discarding the lockfile
+can cause the next run to create duplicate agents or skill uploads.
+
+1. Run one writer at a time per project. Check out the latest branch, including the previous
+   run's lockfile, after the job gets its turn.
+2. Run `funky apply --yes .` to include new files. `--auto-approve` is an alias for `--yes`.
+3. In a step that runs even on failure, stage the lockfile, commit any changes and push them
+   to the branch the next run will use. Skip runs triggered solely by lockfile commits.
+
+If CI cannot push the lockfile, use dry runs there and apply locally. After an interrupted
+request, check Cloud for a completed creation before retrying with the saved lockfile.
 
 ## Skills
 
-A skill is a folder of instructions, scripts and reference files that an agent loads when a
-task calls for it. One folder per skill in `skills/`, beside `agents/`:
-
-```
-agents/
-  researcher.yaml
-skills/
-  pr-summary/
-    SKILL.md
-    scripts/diff.sh
-```
-
-Every skill has a `SKILL.md` at its top level, which starts with the skill's name and a
-description of what it does and when to use it:
+Put each skill in a folder directly under `skills/`. For example, create `skills/pr-summary/SKILL.md`
+with this content.
 
 ```markdown
 ---
 name: pr-summary
-description: Summarizes a pull request. Use when asked to review or describe one.
+description: Summarize the changes and risks in a code review.
 ---
 
-Run `scripts/diff.sh`, then write the summary.
+Explain what changed, who it affects, and how to test it.
 ```
 
-The `name` must be the folder's name: lowercase letters, digits and single hyphens.
+The name must match the folder. Use lowercase letters, digits and single hyphens. Include
+`skills: [pr-summary]` in the agent YAML. You can also list existing project uploads under
+`skill_ids`. Each agent can use up to 32 skills with unique names, totaling at most 256 files
+and 2 MiB expanded. Skill folders may contain regular files and directories. Symlinks are rejected
+and `.DS_Store` is skipped.
 
-`funky apply` uploads the skills together with the agent configs:
-
-- a folder with a new name becomes a new skill;
-- a folder whose files changed becomes the next version of its skill;
-- a folder that has not changed is not uploaded. What counts is each file's path, content and
-  executable bit, not its dates or owner;
-- removing a folder leaves its skill in place.
-
-A folder updates the skill that has its name. If two skills already have that name, `apply`
-stops and lists their ids, because it cannot tell which one the folder means. Skills cannot be
-deleted, so the way out is to rename the folder and the `name` in its `SKILL.md`.
-
-A skill holds only plain files and folders (no symlinks), 30 MiB at most. `.DS_Store` files
-are left out.
-
-To give an agent a skill, list the folder's name under `skills` in the agent file:
-
-```yaml
-# agents/researcher.yaml
-skills: [pr-summary]
-```
-
-- Every name must be a folder in `skills/`. `apply` sends the id of the skill each folder
-  manages, so a new skill and the agent that uses it can go in one `apply`.
-- No version is sent. A task gets the latest version of each skill when it is created, so
-  changing a skill's files uploads a new version and does not touch the agent config.
-- The file is the whole list. Taking a name out takes the skill off the agent, and a file
-  with no `skills` clears any that were set through the API, a pinned version included.
-
-## Authentication
-
-`funky login` signs the CLI in as you, in one project — run it again to switch projects. The
-login lasts 90 days, lives in your OS keychain, and can be revoked with `funky logout` or from
-Settings in the web app. `funky whoami` shows who and where the CLI is acting.
-
-On a machine without a browser, `funky login --no-browser` prints a link and asks for the code
-the page shows.
-
-In CI, set `FUNKY_API_KEY` to a key from https://platform.funky.dev/api-keys instead; it takes
-precedence over a login.
+The CLI uploads changed folders as ZIPs before applying agents. Every upload gets a new ID.
+Changing file contents, paths or executable bits updates all agents that reference the folder
+in the same apply. Old uploads and explicitly referenced IDs stay in Cloud.
 
 ## Development
 

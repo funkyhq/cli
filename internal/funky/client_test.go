@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"testing"
 )
 
@@ -44,8 +43,7 @@ func serve(t *testing.T, handler func(r request) (status int, body string)) (*Cl
 // Not text, and not valid JSON or UTF-8: an upload must arrive as it was sent.
 var archive = []byte{0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, '"', '\n', 0x00}
 
-const reportV1 = `{"id":"sk-1","namespace":"default","name":"report","description":"Writes it.",` +
-	`"archive":"abc123","version":1,"createdAt":"2026-12-10T00:00:00.000Z","updatedAt":"2026-12-10T00:00:00.000Z"}`
+const reportV1 = `{"id":"sk-1","name":"report","sha256":"abc123"}`
 
 func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	client, seen := serve(t, func(request) (int, string) { return 201, reportV1 })
@@ -54,7 +52,7 @@ func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Skill{ID: "sk-1", Name: "report", Description: "Writes it.", Archive: "abc123", Version: 1}
+	want := Skill{ID: "sk-1", Name: "report", SHA256: "abc123"}
 	if *skill != want {
 		t.Errorf("skill = %+v; want %+v", *skill, want)
 	}
@@ -65,62 +63,21 @@ func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	if !bytes.Equal(got.Body, archive) {
 		t.Errorf("body = %v; want the archive's bytes, %v", got.Body, archive)
 	}
-	if got.ContentType != "application/gzip" || got.Auth != "Bearer test-key" {
+	if got.ContentType != "application/zip" || got.Auth != "Bearer test-key" {
 		t.Errorf("Content-Type = %q, Authorization = %q", got.ContentType, got.Auth)
 	}
 }
 
-func TestUpdateSkillUploadsToTheSkillsID(t *testing.T) {
-	client, seen := serve(t, func(request) (int, string) {
-		return 200, `{"id":"sk/1","name":"report","description":"Writes it.","archive":"def456","version":2}`
-	})
-
-	skill, err := client.UpdateSkill(context.Background(), "sk/1", archive)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if skill.Version != 2 || skill.Archive != "def456" {
-		t.Errorf("skill = %+v; want version 2 with the new digest", *skill)
-	}
-	got := (*seen)[0]
-	if got.Method != "POST" || got.Path != "/v1/skills/sk%2F1" {
-		t.Errorf("request = %s %s; want POST /v1/skills/sk%%2F1", got.Method, got.Path)
-	}
-	if !bytes.Equal(got.Body, archive) || got.ContentType != "application/gzip" {
-		t.Errorf("body = %v as %q; want the archive's bytes as application/gzip", got.Body, got.ContentType)
-	}
-}
-
-func TestListSkillsReadsEveryPage(t *testing.T) {
-	pages := map[string]string{
-		"limit=100":         `{"data":[{"id":"c","name":"report","archive":"3","version":4},{"id":"b","name":"audit","archive":"2","version":1}],"hasMore":true,"lastId":"b"}`,
-		"after=b&limit=100": `{"data":[{"id":"a","name":"report","archive":"1","version":2}],"hasMore":false,"lastId":"a"}`,
-		"after=a&limit=100": `{"data":[],"hasMore":false}`,
-	}
+func TestListSkills(t *testing.T) {
 	client, seen := serve(t, func(r request) (int, string) {
-		if r.Method != "GET" || r.Path != "/v1/skills" {
+		if r.Method != "GET" || r.Path != "/v1/skills" || r.Query != "" {
 			return 404, ""
 		}
-		return 200, pages[r.Query]
+		return 200, `{"data":[` + reportV1 + `]}`
 	})
-
-	skills, err := client.ListSkills(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []Skill{
-		{ID: "c", Name: "report", Archive: "3", Version: 4},
-		{ID: "b", Name: "audit", Archive: "2", Version: 1},
-		{ID: "a", Name: "report", Archive: "1", Version: 2},
-	}
-	if !reflect.DeepEqual(skills, want) {
-		t.Errorf("skills = %+v; want %+v", skills, want)
-	}
-	if len(*seen) != 2 {
-		t.Errorf("%d requests; want 2, stopping at the page that has no more", len(*seen))
-	}
-	if got := (*seen)[0]; got.ContentType != "" || len(got.Body) != 0 {
-		t.Errorf("a read sent a body: %q as %q", got.Body, got.ContentType)
+	list, err := client.ListSkills(t.Context())
+	if err != nil || len(list) != 1 || list[0].SHA256 != "abc123" || len(*seen) != 1 {
+		t.Fatal(list, err)
 	}
 }
 
@@ -152,7 +109,6 @@ func TestSkillErrorsAreTheAPIs(t *testing.T) {
 			client, _ := serve(t, func(request) (int, string) { return tc.status, tc.answer })
 			calls := map[string]func() error{
 				"CreateSkill": func() error { _, err := client.CreateSkill(context.Background(), archive); return err },
-				"UpdateSkill": func() error { _, err := client.UpdateSkill(context.Background(), "sk-1", archive); return err },
 				"ListSkills":  func() error { _, err := client.ListSkills(context.Background()); return err },
 			}
 			for call, do := range calls {
@@ -170,16 +126,16 @@ func TestSkillErrorsAreTheAPIs(t *testing.T) {
 func TestAgentConfigCallsStillSendJSON(t *testing.T) {
 	client, seen := serve(t, func(request) (int, string) { return 200, `{"id":"ac-1","version":2}` })
 
-	cfg, err := client.UpdateAgentConfig(context.Background(), "ac-1", map[string]any{"systemPrompt": "hi", "version": 1})
+	cfg, err := client.UpdateAgentConfig(context.Background(), "ac-1", AgentSpec{SystemPrompt: new("hi")}, 1)
 	if err != nil || cfg.ID != "ac-1" || cfg.Version != 2 {
 		t.Fatalf("config = %+v, %v", cfg, err)
 	}
 	got := (*seen)[0]
 	var body map[string]any
-	if err := json.Unmarshal(got.Body, &body); err != nil || body["systemPrompt"] != "hi" || body["version"] != float64(1) {
+	if err := json.Unmarshal(got.Body, &body); err != nil || body["system_prompt"] != "hi" || body["expected_version"] != float64(1) {
 		t.Errorf("body = %s; want the JSON of the request", got.Body)
 	}
-	if got.ContentType != "application/json" {
+	if got.Method != "PUT" || got.Path != "/v1/agent-configs/ac-1" || got.ContentType != "application/json" {
 		t.Errorf("Content-Type = %q; want application/json", got.ContentType)
 	}
 }

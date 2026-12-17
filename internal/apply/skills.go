@@ -1,99 +1,70 @@
 package apply
 
 import (
-	"context"
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/funkyhq/cli/internal/funky"
 	"github.com/funkyhq/cli/internal/project"
 )
 
-// SkillChange is what apply will do for one skill folder.
-type SkillChange struct {
-	Skill  project.Skill
-	Action Action
-	// Remote is the skill the folder manages, at its latest version; nil
-	// for Create.
-	Remote *funky.Skill
-}
+func skillPath(name string) string { return "./skills/" + name }
 
-// PlanSkills matches each skill folder to the skill that has its name and
-// works out whether to upload it. A skill has nothing but its name to be
-// found by, so a folder manages whichever skill carries that name,
-// whoever uploaded it.
-//
-// A folder is uploaded only when its archive is not the one the skill's
-// latest version holds: the API adds a version on every upload, the same
-// bytes included, so skipping an unchanged folder is the caller's job.
-//
-// A project without skills asks the API nothing.
-func PlanSkills(ctx context.Context, api API, skills []project.Skill) ([]SkillChange, error) {
-	if len(skills) == 0 {
-		return nil, nil
-	}
-	remotes, err := api.ListSkills(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("listing skills: %w", err)
-	}
-	byName := map[string][]funky.Skill{}
-	for _, r := range remotes {
-		byName[r.Name] = append(byName[r.Name], r)
-	}
-
-	changes := make([]SkillChange, 0, len(skills))
-	for _, skill := range skills {
-		matches := byName[skill.Name]
-		switch len(matches) {
-		case 0:
-			changes = append(changes, SkillChange{Skill: skill, Action: Create})
-		case 1:
-			remote := matches[0]
-			action := Update
-			if remote.Archive == skill.Digest {
-				action = Unchanged
+// Skill uploads are immutable. An edit gets a new ID, which also changes
+// each agent referencing the folder.
+func (p *Plan) planSkill(s *project.Skill, uploads map[string]funky.Skill, force bool) {
+	ch := Change{File: skillPath(s.Name), Name: s.Name, skill: s, Action: Create}
+	if saved, ok := p.lock.Resources[ch.File]; ok {
+		if _, exists := uploads[saved.ID]; !exists {
+			p.drift(ch.File, saved.ID+" is missing; applying would upload a replacement", force)
+		} else {
+			ch.ID = saved.ID
+			ch.Action = Unchanged
+			if saved.Hash != s.Digest {
+				ch.Action = Update
+				ch.Diff = []string{"upload a new skill ID"}
 			}
-			changes = append(changes, SkillChange{Skill: skill, Action: action, Remote: &remote})
-		default:
-			ids := make([]string, len(matches))
-			for i, m := range matches {
-				ids[i] = m.ID
-			}
-			// Unlike an agent config, a skill cannot be archived, so the
-			// way out is on this side: another name is another skill.
-			return nil, fmt.Errorf("%s: %d skills are named %q (%s), so apply cannot tell which one to update; "+
-				"a skill cannot be deleted, so rename this folder, and name: in its %s, to upload it as a new skill",
-				skill.Dir, len(matches), skill.Name, strings.Join(ids, ", "), project.SkillFile)
 		}
 	}
-	return changes, nil
+	p.Changes = append(p.Changes, ch)
 }
 
-// SkillResult is the skill a change produced, or left alone.
-type SkillResult struct {
-	Change SkillChange
-	Skill  *funky.Skill
-}
-
-// ApplySkills sends each change in order and stops at the first failure,
-// returning the results that succeeded before it.
-func ApplySkills(ctx context.Context, api API, changes []SkillChange) ([]SkillResult, error) {
-	results := make([]SkillResult, 0, len(changes))
-	for _, ch := range changes {
-		var skill *funky.Skill
-		var err error
-		switch ch.Action {
-		case Create:
-			skill, err = api.CreateSkill(ctx, ch.Skill.Archive)
-		case Update:
-			skill, err = api.UpdateSkill(ctx, ch.Remote.ID, ch.Skill.Archive)
-		case Unchanged:
-			skill = ch.Remote
+func (p *Plan) skillIDs(a project.Agent, folders map[string]project.Skill, uploads map[string]funky.Skill) ([]string, error) {
+	ids := slices.Clone(a.SkillIDs)
+	names := map[string]bool{}
+	files, size := 0, 0
+	for _, id := range ids {
+		s, ok := uploads[id]
+		if !ok {
+			return nil, fmt.Errorf("skill_ids: %s is not in this project", id)
 		}
-		if err != nil {
-			return results, fmt.Errorf("%s skill %s (%s): %w", ch.Action, ch.Skill.Name, ch.Skill.Dir, err)
+		if names[s.Name] {
+			return nil, fmt.Errorf("duplicate skill name %q", s.Name)
 		}
-		results = append(results, SkillResult{Change: ch, Skill: skill})
+		names[s.Name] = true
+		files += s.FileCount
+		size += s.SizeBytes
 	}
-	return results, nil
+	for _, name := range a.Skills {
+		s, ok := folders[name]
+		if !ok {
+			return nil, fmt.Errorf("skills: no skill folder skills/%s", name)
+		}
+		if names[name] {
+			return nil, fmt.Errorf("duplicate skill name %q", name)
+		}
+		files += s.FileCount
+		size += s.SizeBytes
+		saved := p.lock.Resources[skillPath(name)]
+		if _, exists := uploads[saved.ID]; exists && saved.Hash == s.Digest {
+			ids = append(ids, saved.ID)
+		} else {
+			ids = append(ids, "new upload: "+skillPath(name))
+		}
+	}
+	if files > project.MaxSkillFiles || size > project.MaxSkillBytes {
+		return nil, fmt.Errorf("combined skills exceed 256 files or 2 MiB")
+	}
+	slices.Sort(ids)
+	return ids, nil
 }

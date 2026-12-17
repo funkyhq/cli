@@ -11,71 +11,25 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/funkyhq/cli/internal/funky"
 )
 
 // AgentsDir is the folder, relative to the project root, that holds agent files.
 const AgentsDir = "agents"
 
-// NameKey is the metadata key that ties a remote agent config to its local
-// file. Agent configs have no name of their own, so apply finds the config
-// a file manages by this key.
-const NameKey = "funky.dev/name"
-
-var nameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-
-// Agent is one agents/*.yaml file. Field names match the API's agent
-// config wire shape, so the README's JSON examples translate one to one.
+// An agent's path binds it to an ID in the lockfile. Name is a display name.
 type Agent struct {
-	// Name identifies the config across applies. Defaults to the file name
-	// without its extension.
-	Name          string              `yaml:"name"`
-	Inference     *Inference          `yaml:"inference"`
-	SystemPrompt  *string             `yaml:"systemPrompt"`
-	Network       *Network            `yaml:"network"`
-	Packages      map[string][]string `yaml:"packages"`
-	Credentials   []Credential        `yaml:"credentials"`
-	SetupCommands []string            `yaml:"setupCommands"`
-	Resources     *Resources          `yaml:"resources"`
-	// Skills names the skills the agent has: folders in skills/. It is
-	// not part of Spec, because the API takes skills by id and a folder's
-	// id is known only once apply has looked the skill up or uploaded it.
-	Skills   []string       `yaml:"skills"`
-	Metadata map[string]any `yaml:"metadata"`
-
-	// File is the path the agent was read from.
-	File string `yaml:"-"`
-}
-
-type Inference struct {
-	Provider    string   `yaml:"provider" json:"provider"`
-	Model       string   `yaml:"model" json:"model"`
-	MaxTokens   *int     `yaml:"maxTokens" json:"maxTokens,omitempty"`
-	Temperature *float64 `yaml:"temperature" json:"temperature,omitempty"`
-}
-
-type Network struct {
-	Type    string    `yaml:"type" json:"type"`
-	Domains *[]string `yaml:"domains" json:"domains,omitempty"`
-}
-
-// Resources sizes the agent's sandbox. A field left out is the API's
-// default (2 vCPUs, 1024 MiB), so an empty or missing block sends {}.
-type Resources struct {
-	CPUCount *int `yaml:"cpuCount" json:"cpuCount,omitempty"`
-	MemoryMB *int `yaml:"memoryMB" json:"memoryMB,omitempty"`
-}
-
-type Credential struct {
-	Type    string   `yaml:"type" json:"type"`
-	Env     string   `yaml:"env" json:"env"`
-	Secret  string   `yaml:"secret" json:"secret"`
-	Domains []string `yaml:"domains" json:"domains"`
-	Header  string   `yaml:"header" json:"header"`
-	Value   string   `yaml:"value" json:"value"`
+	funky.AgentSpec `yaml:",inline"`
+	File            string   `yaml:"-"`
+	Skills          []string `yaml:"skills"`
+	// An omitted provider preserves the billing choice on the same harness.
+	InheritProvider bool `yaml:"-"`
 }
 
 // Init creates the project structure under root. It reports whether
@@ -99,7 +53,7 @@ func Init(root string) (bool, error) {
 }
 
 // LoadAgents reads every *.yaml and *.yml file directly under
-// root/agents, sorted by file name. Names must be unique.
+// root/agents, sorted by file name.
 func LoadAgents(root string) ([]Agent, error) {
 	dir := filepath.Join(root, AgentsDir)
 	entries, err := os.ReadDir(dir)
@@ -109,24 +63,21 @@ func LoadAgents(root string) ([]Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
 	var agents []Agent
-	seen := map[string]string{}
+
 	for _, e := range entries {
 		ext := filepath.Ext(e.Name())
 		if e.IsDir() || (ext != ".yaml" && ext != ".yml") {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
+		if !utf8.ValidString(e.Name()) || strings.ContainsAny(e.Name(), "\r\n\t\x1b") {
+			return nil, fmt.Errorf("invalid agent filename %q", e.Name())
+		}
 		agent, err := loadAgent(path, strings.TrimSuffix(e.Name(), ext))
 		if err != nil {
 			return nil, err
 		}
-		if prev, dup := seen[agent.Name]; dup {
-			return nil, fmt.Errorf("%s: name %q is already used by %s", path, agent.Name, prev)
-		}
-		seen[agent.Name] = path
 		agents = append(agents, agent)
 	}
 	return agents, nil
@@ -146,83 +97,142 @@ func loadAgent(path, defaultName string) (Agent, error) {
 		}
 		return Agent{}, fmt.Errorf("%s: %w", path, err)
 	}
-	a.File = path
-	if a.Name == "" {
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return Agent{}, fmt.Errorf("%s: expected exactly one YAML document", path)
+	}
+	// Null has a different meaning from omission for the billing provider.
+	var fields map[string]yaml.Node
+	if err := yaml.Unmarshal(raw, &fields); err != nil {
+		return Agent{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if prompt, ok := fields["system_prompt"]; ok && prompt.ShortTag() != "!!str" && prompt.ShortTag() != "!!null" {
+		return Agent{}, fmt.Errorf("%s: system_prompt must be text or null", path)
+	}
+	_, set := fields["byok_provider"]
+	a.InheritProvider = !set
+	a.File = filepath.ToSlash(filepath.Join(AgentsDir, filepath.Base(path)))
+	if _, set := fields["name"]; !set {
 		a.Name = defaultName
 	}
-	if err := a.validate(); err != nil {
+	if _, set := fields["network"]; !set {
+		a.Network = funky.Network{Type: "limited", AllowedHosts: &[]string{}}
+	}
+	if err := a.normalize(); err != nil {
 		return Agent{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return a, nil
 }
 
-// validate checks only what the CLI itself depends on; the API validates
-// the rest and its messages are passed through.
-func (a *Agent) validate() error {
-	if !nameRE.MatchString(a.Name) {
-		return fmt.Errorf("name %q must be 1-64 characters: letters, digits, _ and -", a.Name)
+var (
+	hostLabel    = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+	pipPackage   = regexp.MustCompile("^([a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)(==[0-9][a-zA-Z0-9._+-]*)?$")
+	pipSeparator = regexp.MustCompile("[-_.]+")
+	npmPackage   = regexp.MustCompile("^((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(@[0-9]+[.][0-9]+[.][0-9]+(?:-[a-zA-Z0-9.-]+)?)?$")
+	skillID      = regexp.MustCompile("^skill_[a-z0-9]{32}$")
+)
+
+// Match Cloud's canonical form so equivalent lists don't cause updates.
+func (a *Agent) normalize() error {
+	a.Name = strings.TrimSpace(a.Name)
+	if a.Name == "" || utf8.RuneCountInString(a.Name) > 100 || strings.ContainsRune(a.Name, 0) {
+		return errors.New("name must contain 1–100 characters without NUL")
 	}
-	var missing []string
-	if a.Inference == nil {
-		missing = append(missing, "inference")
+	if a.Harness == "" || a.Model == "" {
+		return errors.New("harness and model are required")
 	}
-	if a.SystemPrompt == nil {
-		missing = append(missing, "systemPrompt")
+	if a.SystemPrompt != nil {
+		if len(*a.SystemPrompt) > 16384 || strings.ContainsRune(*a.SystemPrompt, 0) {
+			return errors.New("system_prompt must be at most 16384 UTF-8 bytes without NUL")
+		}
+		if strings.TrimSpace(*a.SystemPrompt) == "" {
+			a.SystemPrompt = nil
+		}
 	}
-	if a.Network == nil {
-		missing = append(missing, "network")
+	switch a.Network.Type {
+	case "unrestricted":
+		if a.Network.AllowedHosts != nil {
+			return errors.New("omit network.allowed_hosts for unrestricted networks")
+		}
+	case "limited":
+		if a.Network.AllowedHosts == nil {
+			return errors.New("network.allowed_hosts is required for limited networks")
+		}
+		hosts := *a.Network.AllowedHosts
+		if len(hosts) > 100 {
+			return errors.New("network.allowed_hosts supports up to 100 hosts")
+		}
+		for i, host := range hosts {
+			host = strings.ToLower(host)
+			labels := strings.Split(strings.TrimPrefix(host, "*."), ".")
+			for _, label := range labels {
+				if len(host) > 253 || len(labels) < 2 || !hostLabel.MatchString(label) {
+					return fmt.Errorf("network.allowed_hosts: invalid DNS name %q", host)
+				}
+			}
+			if labels[len(labels)-1][0] < 'a' {
+				return fmt.Errorf("network.allowed_hosts: invalid DNS name %q", host)
+			}
+			hosts[i] = host
+		}
+		slices.Sort(hosts)
+		*a.Network.AllowedHosts = slices.Compact(hosts)
+	default:
+		return errors.New("network.type must be limited or unrestricted")
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("missing required field(s): %s", strings.Join(missing, ", "))
+	var err error
+	if a.Packages.Pip, err = packages("pip", a.Packages.Pip, pipPackage); err != nil {
+		return err
+	}
+	if a.Packages.NPM, err = packages("npm", a.Packages.NPM, npmPackage); err != nil {
+		return err
+	}
+	if len(a.SkillIDs)+len(a.Skills) > 32 {
+		return errors.New("at most 32 skills per agent")
+	}
+	if a.SkillIDs == nil {
+		a.SkillIDs = []string{}
+	}
+	slices.Sort(a.SkillIDs)
+	for i, id := range a.SkillIDs {
+		if !skillID.MatchString(id) || i > 0 && a.SkillIDs[i-1] == id {
+			return fmt.Errorf("invalid or duplicate skill_ids entry %q", id)
+		}
 	}
 	for i, skill := range a.Skills {
-		if len(skill) > maxSkillName || !skillNameRE.MatchString(skill) {
-			return fmt.Errorf("skills: %q is not a skill's name; list the names of folders in %s/", skill, SkillsDir)
+		if len(skill) > maxSkillName || !skillNameRE.MatchString(skill) || skill == "synced" {
+			return fmt.Errorf("skills: %q is not a skill's name; use folder names in skills/", skill)
 		}
-		for _, earlier := range a.Skills[:i] {
-			if earlier == skill {
-				return fmt.Errorf("skills: %q is listed twice", skill)
-			}
+		if slices.Contains(a.Skills[:i], skill) {
+			return fmt.Errorf("skills: %q is listed twice", skill)
 		}
-	}
-	if _, ok := a.Metadata[NameKey]; ok {
-		return fmt.Errorf("metadata key %q is set by funky from the agent's name; remove it", NameKey)
 	}
 	return nil
 }
 
-// Spec is the agent config body this file describes: every field the API
-// accepts on create but skills, with optional collections defaulted to
-// empty and the name recorded in metadata.
-func (a *Agent) Spec() map[string]any {
-	metadata := map[string]any{NameKey: a.Name}
-	for k, v := range a.Metadata {
-		metadata[k] = v
+func packages(manager string, specs []string, pattern *regexp.Regexp) ([]string, error) {
+	if len(specs) > 100 {
+		return nil, fmt.Errorf("packages.%s supports up to 100 packages", manager)
 	}
-	packages := a.Packages
-	if packages == nil {
-		packages = map[string][]string{}
+	byName := map[string]string{}
+	out := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		parts := pattern.FindStringSubmatch(spec)
+		if parts == nil || len(spec) > 214 {
+			return nil, fmt.Errorf("packages.%s: invalid package %q, use a name or exact version", manager, spec)
+		}
+		name, version := parts[1], parts[2]
+		if manager == "pip" {
+			name = pipSeparator.ReplaceAllString(strings.ToLower(name), "-")
+		}
+		if previous, exists := byName[name]; exists {
+			if previous != version {
+				return nil, fmt.Errorf("packages.%s: use only one version of %s", manager, name)
+			}
+			continue
+		}
+		byName[name] = version
+		out = append(out, name+version)
 	}
-	credentials := a.Credentials
-	if credentials == nil {
-		credentials = []Credential{}
-	}
-	setupCommands := a.SetupCommands
-	if setupCommands == nil {
-		setupCommands = []string{}
-	}
-	resources := a.Resources
-	if resources == nil {
-		resources = &Resources{}
-	}
-	return map[string]any{
-		"inference":     a.Inference,
-		"systemPrompt":  *a.SystemPrompt,
-		"network":       a.Network,
-		"packages":      packages,
-		"credentials":   credentials,
-		"setupCommands": setupCommands,
-		"resources":     resources,
-		"metadata":      metadata,
-	}
+	slices.Sort(out)
+	return out, nil
 }
