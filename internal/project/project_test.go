@@ -15,9 +15,8 @@ func writeAgent(t *testing.T, root, file, body string) {
 }
 
 const minimal = `
-inference: {provider: anthropic, model: claude-sonnet-5}
-systemPrompt: hi
-network: {type: none}
+harness: codex
+model: gpt-6.2-sol
 `
 
 func TestInitCreatesAgentsDirOnce(t *testing.T) {
@@ -65,12 +64,36 @@ func TestLoadAgents(t *testing.T) {
 		t.Fatalf("agents = %+v; want alpha (a.yaml) then b", agents)
 	}
 
-	spec := agents[1].Spec()
-	if got := spec["metadata"].(map[string]any)[NameKey]; got != "b" {
-		t.Errorf("metadata name = %v; want b", got)
+	a := agents[1]
+	if a.Network.Type != "limited" || a.Network.AllowedHosts == nil || a.Packages.Pip == nil || a.Packages.NPM == nil || a.SkillIDs == nil || a.SystemPrompt != nil {
+		t.Errorf("wrong defaults: %+v", a)
 	}
-	if spec["packages"] == nil || spec["credentials"] == nil || spec["setupCommands"] == nil || spec["resources"] == nil {
-		t.Errorf("optional collections should default to empty, got %+v", spec)
+}
+
+func TestPromptAndCanonicalization(t *testing.T) {
+	root := t.TempDir()
+	Init(root)
+	writeAgent(t, root, "a.yaml", minimal+`name: "  Code reviewer "
+system_prompt: |
+  You are a reviewer.
+    Keep this indented.
+network: {type: limited, allowed_hosts: [GitHub.com, api.github.com, github.com]}
+packages: {pip: [Foo_Bar, foo-bar, a], npm: [express, express]}
+`)
+	writeAgent(t, root, "b.yml", minimal+"name: Code reviewer\nsystem_prompt: '   '\nbyok_provider: null\n")
+	agents, err := LoadAgents(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := agents[0], agents[1]
+	if a.Name != "Code reviewer" || b.Name != a.Name || *a.SystemPrompt != "You are a reviewer.\n  Keep this indented.\n" || b.SystemPrompt != nil {
+		t.Fatal(a, b)
+	}
+	if !a.InheritProvider || b.InheritProvider {
+		t.Fatal("null provider must select subscription")
+	}
+	if strings.Join(*a.Network.AllowedHosts, ",") != "api.github.com,github.com" || strings.Join(a.Packages.Pip, ",") != "a,foo-bar" || len(a.Packages.NPM) != 1 {
+		t.Fatal(a)
 	}
 }
 
@@ -79,13 +102,17 @@ func TestLoadAgentsErrors(t *testing.T) {
 		files map[string]string
 		want  string
 	}{
-		"missing fields":   {map[string]string{"a.yaml": "systemPrompt: hi\n"}, "inference, network"},
-		"unknown field":    {map[string]string{"a.yaml": minimal + "sytemPrompt: typo\n"}, "sytemPrompt"},
-		"unknown resource": {map[string]string{"a.yaml": minimal + "resources: {cpus: 4}\n"}, "cpus"},
-		"bad name":         {map[string]string{"a.yaml": "name: has space\n" + minimal}, "has space"},
+		"missing fields":   {map[string]string{"a.yaml": "system_prompt: hi\n"}, "harness and model"},
+		"legacy":           {map[string]string{"a.yaml": minimal + "systemPrompt: hi\n"}, "systemPrompt"},
+		"legacy metadata":  {map[string]string{"a.yaml": minimal + "metadata: {}\n"}, "metadata"},
+		"bad name":         {map[string]string{"a.yaml": "name: '   '\n" + minimal}, "name"},
+		"bad network":      {map[string]string{"a.yaml": minimal + "network: {type: limited, allowed_hosts: [https://github.com]}\n"}, "invalid DNS"},
+		"bad pip version":  {map[string]string{"a.yaml": minimal + "packages: {pip: [ruff, ruff==0.5.0]}\n"}, "one version"},
+		"too long prompt":  {map[string]string{"a.yaml": minimal + "system_prompt: " + strings.Repeat("é", 8193)}, "16384"},
+		"nontext prompt":   {map[string]string{"a.yaml": minimal + "system_prompt: false\n"}, "system_prompt"},
+		"nul in prompt":    {map[string]string{"a.yaml": minimal + "system_prompt: \"a\\0b\"\n"}, "without NUL"},
 		"empty file":       {map[string]string{"a.yaml": ""}, "empty"},
-		"duplicate name":   {map[string]string{"a.yaml": "name: x\n" + minimal, "b.yaml": "name: x\n" + minimal}, "already used"},
-		"reserved key":     {map[string]string{"a.yaml": minimal + "metadata: {funky.dev/name: y}\n"}, NameKey},
+		"multiple docs":    {map[string]string{"a.yaml": minimal + "---\n" + minimal}, "one YAML document"},
 		"skill not a name": {map[string]string{"a.yaml": minimal + "skills: [skills/report]\n"}, `"skills/report" is not a skill's name`},
 		"skill too long":   {map[string]string{"a.yaml": minimal + "skills: [" + strings.Repeat("a", 65) + "]\n"}, "is not a skill's name"},
 		"skill twice":      {map[string]string{"a.yaml": minimal + "skills: [report, audit, report]\n"}, `"report" is listed twice`},
@@ -122,9 +149,5 @@ func TestLoadAgentsSkills(t *testing.T) {
 	}
 	if len(agents[1].Skills) != 0 {
 		t.Errorf("skills = %v; want none", agents[1].Skills)
-	}
-	// The API takes skills by id, which a file does not have.
-	if _, ok := agents[0].Spec()["skills"]; ok {
-		t.Error("Spec carries skills; want them left to apply")
 	}
 }

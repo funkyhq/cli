@@ -348,18 +348,18 @@ func TestLoadMovesALegacyLoginToTheNewHost(t *testing.T) {
 	}
 
 	got, err := Load()
-	if err != nil || got.Console != DefaultAPIURL || got.Credential != "fkc_legacy" || got.User.Email != "alice@example.com" {
-		t.Fatalf("Load = %+v, %v; want the same login on %s", got, err, DefaultAPIURL)
+	if err != nil || got.Console != DefaultConsoleURL || got.Credential != "fkc_legacy" || got.User.Email != "alice@example.com" {
+		t.Fatalf("Load = %+v, %v; want the same login on %s", got, err, DefaultConsoleURL)
 	}
 	raw, _ := os.ReadFile(path)
-	if !strings.Contains(string(raw), DefaultAPIURL) || strings.Contains(string(raw), "fkc_legacy") {
+	if !strings.Contains(string(raw), DefaultConsoleURL) || strings.Contains(string(raw), "fkc_legacy") {
 		t.Fatalf("session file after migration = %s", raw)
 	}
 	if _, err := keyring.Get(keyringService, keyringAccount(LegacyAPIURL, path)); !errors.Is(err, keyring.ErrNotFound) {
 		t.Fatalf("legacy keychain entry still present: %v", err)
 	}
 	again, err := Load()
-	if err != nil || again.Credential != "fkc_legacy" || again.Console != DefaultAPIURL {
+	if err != nil || again.Credential != "fkc_legacy" || again.Console != DefaultConsoleURL {
 		t.Fatalf("second Load = %+v, %v", again, err)
 	}
 }
@@ -369,7 +369,7 @@ func TestLoadMovesALegacyFileLogin(t *testing.T) {
 	t.Setenv("FUNKY_CONFIG_DIR", t.TempDir())
 	Save(&Session{Credential: "fkc_legacy", Console: LegacyAPIURL})
 	got, err := Load()
-	if err != nil || got.Console != DefaultAPIURL || got.Credential != "fkc_legacy" {
+	if err != nil || got.Console != DefaultConsoleURL || got.Credential != "fkc_legacy" {
 		t.Fatalf("Load = %+v, %v", got, err)
 	}
 }

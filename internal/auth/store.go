@@ -114,12 +114,10 @@ func Load() (*Session, error) {
 	return &s, nil
 }
 
-// migrateLegacyConsole moves a login saved against the retired API host to
-// its successor: the same credential works on both hosts, so the user never
-// has to log in again. Best effort: if the rewrite can't be saved, this run
-// still uses the new host and the next run tries again.
+// Older CLI sessions used the host now reserved for the public API. Move
+// those logins to the CLI console. A failed rewrite is retried on next load.
 func migrateLegacyConsole(s *Session, path string) {
-	s.Console = DefaultAPIURL
+	s.Console = DefaultConsoleURL
 	if _, err := Save(s); err != nil {
 		return
 	}

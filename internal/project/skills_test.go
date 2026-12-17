@@ -1,9 +1,8 @@
 package project
 
 import (
-	"archive/tar"
+	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -46,38 +45,27 @@ type entry struct {
 // should not carry.
 func unpack(t *testing.T, archive []byte) []entry {
 	t.Helper()
-	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	z, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !gz.ModTime.IsZero() || gz.Name != "" {
-		t.Errorf("gzip header records mtime %v, name %q; want neither", gz.ModTime, gz.Name)
-	}
 	var entries []entry
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return entries
+	for _, f := range z.File {
+		if !f.Mode().IsRegular() {
+			t.Fatal(f.Name, f.Mode())
 		}
+		r, err := f.Open()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h.Typeflag != tar.TypeReg {
-			t.Errorf("%s: type %q; want a plain file", h.Name, h.Typeflag)
-		}
-		if h.Uid != 0 || h.Gid != 0 || h.Uname != "" || h.Gname != "" {
-			t.Errorf("%s: records an owner: %d/%d %q/%q", h.Name, h.Uid, h.Gid, h.Uname, h.Gname)
-		}
-		if !h.ModTime.Equal(packTime) {
-			t.Errorf("%s: mtime %v; want the fixed %v", h.Name, h.ModTime, packTime)
-		}
-		body, err := io.ReadAll(tr)
+		body, err := io.ReadAll(r)
+		r.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
-		entries = append(entries, entry{h.Name, h.Mode, string(body)})
+		entries = append(entries, entry{f.Name, int64(f.Mode().Perm()), string(body)})
 	}
+	return entries
 }
 
 func TestLoadSkillsWithoutSkillsDir(t *testing.T) {
@@ -349,19 +337,12 @@ func TestReadSkillMD(t *testing.T) {
 	accepted := map[string]string{
 		"plain":              "---\nname: report\ndescription: d\n---\nbody",
 		"CRLF":               "---\r\nname: report\r\ndescription: d\r\n---\r\nbody",
-		"quoted, no body":    "--- \nname: \"report\"\ndescription: 'd'\n---",
 		"a second --- block": "---\nname: report\ndescription: d\n---\n---\nname: other\n---\n",
 		"folded description": "---\nname: report\ndescription: >\n  Writes the report.\n  Use it weekly.\n---\n",
 		"extra fields":       "---\nname: report\ndescription: d\nlicense: MIT\nmetadata: {a: 1}\n---\n",
 		"1024 characters":    "---\nname: report\ndescription: " + strings.Repeat("a", 1024) + "\n---\n",
 		// Read by the API as text, which drops a byte order mark.
 		"byte order mark": "\uFEFF---\nname: report\ndescription: d\n---\n",
-		"alias":           "---\nname: &n report\ndescription: *n\n---\n",
-		// The API's YAML reader and this one could disagree on what these
-		// are (this one calls the first a date), so the API decides.
-		"date-like description":   "---\nname: report\ndescription: 2026-12-10\n---\n",
-		"number-like description": "---\nname: report\ndescription: 1_000\n---\n",
-		"1024 after the spaces":   "---\nname: report\ndescription: \"  " + strings.Repeat("a", 1024) + "  \"\n---\n",
 	}
 	for name, doc := range accepted {
 		if got, err := readSkillMD([]byte(doc)); err != nil || got != "report" {
@@ -369,27 +350,12 @@ func TestReadSkillMD(t *testing.T) {
 		}
 	}
 
-	// The API counts a description as JavaScript does: a character
-	// outside the basic plane, like most emoji, counts twice.
-	emoji := func(n int) []byte {
-		return []byte("---\nname: report\ndescription: " + strings.Repeat("\U0001F600", n) + "\n---\n")
+	for _, desc := range []string{"*n", "42", "'   '", strings.Repeat("😀", 1025)} {
+		if _, err := readSkillMD([]byte("---\nname: report\ndescription: " + desc + "\n---\n")); err == nil {
+			t.Errorf("accepted invalid description %q", desc)
+		}
 	}
-	// A folder may be named like a date, and the API reads such a name as text.
-	if got, err := readSkillMD([]byte("---\nname: 2026-12-10\ndescription: d\n---\n")); err != nil || got != "2026-12-10" {
-		t.Errorf("date-like name: readSkillMD = %q, %v; want 2026-12-10", got, err)
-	}
-	// Trimmed as the API trims: a next-line character is not white space
-	// to JavaScript, a no-break space is.
-	if _, err := readSkillMD([]byte("---\nname: report\ndescription: \"\\N\"\n---\n")); err != nil {
-		t.Errorf("next-line description: %v; want it left to the API", err)
-	}
-	if _, err := readSkillMD([]byte("---\nname: report\ndescription: \"\\_\"\n---\n")); err == nil {
-		t.Error("no-break-space description: want it refused as blank")
-	}
-	if _, err := readSkillMD(emoji(512)); err != nil {
-		t.Errorf("512 emoji: %v; want them accepted, as 1024 characters", err)
-	}
-	if _, err := readSkillMD(emoji(513)); err == nil || !strings.Contains(err.Error(), "description is 1026 characters") {
-		t.Errorf("513 emoji: err = %v; want them counted as 1026 characters", err)
+	if _, err := readSkillMD([]byte("---\nname: report\ndescription: " + strings.Repeat("😀", 1024) + "\n---\n")); err != nil {
+		t.Fatal(err)
 	}
 }

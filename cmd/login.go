@@ -16,10 +16,10 @@ var noBrowser bool
 
 var loginCmd = &cobra.Command{
 	Use:   "login",
-	Short: "Log in to Funky Cloud in your browser",
+	Short: "Log in with the legacy browser service",
 	Long: `Log in to Funky Cloud as yourself. This opens your browser, where you sign
 in, pick the project the CLI should work in, and approve this machine. Run it
-again to switch projects.
+again to switch projects. The new Cloud API requires FUNKY_API_KEY for apply.
 
 The login lasts 90 days and can be revoked from Settings in the web app or
 with ` + "`funky logout`" + `. On a machine without a browser, use --no-browser and
