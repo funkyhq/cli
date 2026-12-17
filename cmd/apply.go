@@ -60,7 +60,7 @@ Conflicting external edits block apply until reviewed with --force.`,
 					return nil
 				}
 			}
-			client, target, origin, err := newClient()
+			client, target, origin, err := newClient(cmd.Context())
 			if err != nil {
 				return err
 			}

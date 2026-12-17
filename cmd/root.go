@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -22,11 +23,12 @@ var rootCmd = &cobra.Command{
 	Long: `Describe agents in agents/*.yaml and keep their skills in skills/.
 Commit funky-lock.json to share the same Cloud IDs with your team.
 
+  funky login             sign in and select a Cloud project
   funky init              create the agents/ folder
   funky apply --dry-run   preview changes
   funky apply             review and apply changes
 
-Set FUNKY_API_KEY to a project key from https://console.funky.dev.
+For CI, set FUNKY_API_KEY to a project key from https://console.funky.dev.
 It takes precedence over a saved login.`,
 	Version:      buildVersion(),
 	SilenceUsage: true,
@@ -60,7 +62,7 @@ func apiKey() string { return strings.TrimSpace(os.Getenv("FUNKY_API_KEY")) }
 
 // newClient builds an API client from FUNKY_API_KEY or, failing that, the
 // saved login. target names the project it acts on, for the plan header.
-func newClient() (client *funky.Client, target string, origin apply.Origin, err error) {
+func newClient(ctx context.Context) (client *funky.Client, target string, origin apply.Origin, err error) {
 	ep := auth.EndpointsFromEnv()
 	// This URL is displayed in the plan and committed in the lockfile.
 	u, err := url.Parse(ep.API)
@@ -76,21 +78,21 @@ func newClient() (client *funky.Client, target string, origin apply.Origin, err 
 	if key := apiKey(); key != "" {
 		return funky.NewClient(ep.API, funky.StaticToken(key)), "the FUNKY_API_KEY project" + suffix, origin, nil
 	}
-	if ep.API == auth.DefaultAPIURL && ep.Console == auth.DefaultConsoleURL {
-		return nil, "", origin, errors.New("Cloud requires a project API key. Set FUNKY_API_KEY from https://console.funky.dev")
-	}
-	session, err := loadSession(ep)
+	tokens, err := loginTokens(ep)
 	if err != nil {
 		return nil, "", origin, err
 	}
-	origin.ProjectID = session.Project.ID
-	origin.OrganizationID = session.Org.ID
-	tokens := &auth.TokenSource{Console: auth.NewConsole(ep.Console), Credential: session.Credential}
-	return funky.NewClient(ep.API, tokens), session.Target() + suffix, origin, nil
+	access, err := tokens.Access(ctx)
+	if err != nil {
+		return nil, "", origin, err
+	}
+	origin.ProjectID = access.Project.ID
+	origin.OrganizationID = access.Org.ID
+	return funky.NewClient(ep.API, tokens), access.Target() + suffix, origin, nil
 }
 
-// loadSession is the saved login for ep's console, or a hint to log in.
-func loadSession(ep auth.Endpoints) (*auth.Session, error) {
+// loginTokens uses a saved login only with the console that issued it.
+func loginTokens(ep auth.Endpoints) (*auth.TokenSource, error) {
 	session, err := auth.Load()
 	if errors.Is(err, auth.ErrNotLoggedIn) {
 		return nil, fmt.Errorf("%w: run `funky login` (or set FUNKY_API_KEY)", err)
@@ -101,5 +103,8 @@ func loadSession(ep auth.Endpoints) (*auth.Session, error) {
 	if session.Console != ep.Console {
 		return nil, fmt.Errorf("logged in to %s, not %s: run `funky login`", session.Console, ep.Console)
 	}
-	return session, nil
+	return &auth.TokenSource{
+		Console: auth.NewConsole(ep.Console), Credential: session.Credential,
+		ProjectID: session.Project.ID, OrganizationID: session.Org.ID,
+	}, nil
 }

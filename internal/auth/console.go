@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,7 +41,14 @@ type Console struct {
 }
 
 func NewConsole(baseURL string) *Console {
-	return &Console{BaseURL: strings.TrimRight(baseURL, "/"), HTTP: http.DefaultClient}
+	return &Console{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		HTTP: &http.Client{
+			Timeout: 30 * time.Second,
+			// Don't forward a verifier or credential to a redirected endpoint.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 }
 
 type exchangeResponse struct {
@@ -56,6 +64,9 @@ func (c *Console) Exchange(ctx context.Context, code, verifier string) (*exchang
 	err := c.post(ctx, "/console/v1/cli/token", "", map[string]string{"code": code, "code_verifier": verifier}, &out)
 	if err != nil {
 		return nil, err
+	}
+	if out.Credential == "" || out.Project.ID == "" || out.Org.ID == "" {
+		return nil, errors.New("incomplete login from the Funky console")
 	}
 	return &out, nil
 }
@@ -125,12 +136,13 @@ func (c *Console) post(ctx context.Context, path, bearer string, body, out any) 
 // from the CLI credential shortly before the current one expires — so a
 // long apply never runs on an expired token.
 type TokenSource struct {
-	Console    *Console
-	Credential string
-	Now        func() time.Time
+	Console                   *Console
+	Credential                string
+	ProjectID, OrganizationID string
+	Now                       func() time.Time
 
 	mu      sync.Mutex
-	token   string
+	access  *accessResponse
 	expires time.Time
 }
 
@@ -138,20 +150,34 @@ type TokenSource struct {
 const refreshMargin = 30 * time.Second
 
 func (s *TokenSource) Token(ctx context.Context) (string, error) {
+	access, err := s.Access(ctx)
+	if err != nil {
+		return "", err
+	}
+	return access.AccessToken, nil
+}
+
+// Access returns the server's current identity and caches its token for the plan.
+// Check the approved project on every refresh, including after a long review.
+func (s *TokenSource) Access(ctx context.Context) (*accessResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now
 	if s.Now != nil {
 		now = s.Now
 	}
-	if s.token != "" && now().Add(refreshMargin).Before(s.expires) {
-		return s.token, nil
+	if s.access != nil && now().Add(refreshMargin).Before(s.expires) {
+		return s.access, nil
 	}
 	resp, err := s.Console.AccessToken(ctx, s.Credential)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	s.token = resp.AccessToken
+	if resp.AccessToken == "" || resp.Project.ID == "" || resp.Org.ID == "" ||
+		resp.Project.ID != s.ProjectID || resp.Org.ID != s.OrganizationID {
+		return nil, errors.New("the login no longer matches the saved project. Run `funky login` again")
+	}
+	s.access = resp
 	s.expires = now().Add(time.Duration(resp.ExpiresIn) * time.Second)
-	return s.token, nil
+	return s.access, nil
 }

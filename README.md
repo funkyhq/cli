@@ -21,14 +21,17 @@ go install github.com/funkyhq/cli/cmd/funky@latest
 
 ## Quick start
 
-In the [Cloud console](https://console.funky.dev), choose the project and connect a harness under
-**Agents → Access tokens**. Set `FUNKY_API_KEY` in your environment to the project's Funky API key.
-Keep it out of Git. The new Cloud API requires a project key. The existing browser commands
-(`funky login`, `whoami` and `logout`) still work with the legacy CLI login service. A project key
-takes precedence over any saved login.
+Run these commands in your repository. In the browser, sign in to Funky Cloud, select
+your organization and project, and approve this computer.
 
-From the repository root, run `funky init` to create `agents/`. Save this as `agents/reviewer.yaml`
-if your project has Codex connected.
+```bash
+funky login
+funky whoami
+funky init
+```
+
+In the [Cloud console](https://console.funky.dev), connect a harness to that project under
+**Agents → Access tokens**. If you connected Codex, save this as `agents/reviewer.yaml`.
 
 ```yaml
 harness: codex
@@ -47,6 +50,16 @@ git add agents/reviewer.yaml funky-lock.json
 Type `yes` after reviewing the plan. The first apply creates an agent named `reviewer` at version 1.
 Edit its prompt and reapply to update the same ID. Applying the same configuration again leaves its
 version unchanged.
+
+## Login and project selection
+
+- Run `funky login` again to switch projects or replace a login from the old backend.
+  `funky whoami` checks the active login with Cloud.
+- For SSH or a machine without a browser, run `funky login --no-browser`. Open the link
+  on a trusted device. Paste the one-time code only into the terminal that requested it.
+- Approval lasts 90 days. It lets this device list harnesses and manage agent configs and
+  skills in the selected project. Run `funky logout` or revoke the device in **Settings → CLI sessions**.
+- `FUNKY_API_KEY` takes precedence over a saved login. Unset it to use your browser login.
 
 ## Agent YAML
 
@@ -113,6 +126,7 @@ project IDs. It contains no API key or prompt text. The plan itself **does** sho
 
 ## Running in CI
 
+Set `FUNKY_API_KEY` to a project API key from the Cloud console using your CI secret store.
 Use `funky apply --dry-run .` from the project root for previews. It includes new files, reports
 conflicts and exits successfully without writing. Invalid YAML and API errors still fail.
 
@@ -160,8 +174,10 @@ go test ./...
 go run ./cmd/funky --help
 ```
 
-`FUNKY_API_URL`, `FUNKY_CONSOLE_URL` and `FUNKY_PLATFORM_URL` point the CLI at non-production
-services; `FUNKY_CONFIG_DIR` moves where the login is saved.
+By default the CLI signs in at `https://console.funky.dev` and applies changes at
+`https://api.funky.dev`. For a local server that hosts both services, set `FUNKY_API_URL` to
+its base URL. Override `FUNKY_CONSOLE_URL` for a separate login service and `FUNKY_PLATFORM_URL`
+for a separate browser app. Use a dedicated `FUNKY_CONFIG_DIR` to keep local logins separate.
 
 ## Releasing
 
