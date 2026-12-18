@@ -15,14 +15,15 @@ import (
 // AgentSpec contains the complete set of writable fields. A replacement must
 // include empty lists and explicit nulls to clear previously set values.
 type AgentSpec struct {
-	Name         string   `json:"name" yaml:"name"`
-	Harness      string   `json:"harness" yaml:"harness"`
-	Model        string   `json:"model" yaml:"model"`
-	BYOKProvider *string  `json:"byok_provider" yaml:"byok_provider"`
-	SystemPrompt *string  `json:"system_prompt" yaml:"system_prompt"`
-	Network      Network  `json:"network" yaml:"network"`
-	Packages     Packages `json:"packages" yaml:"packages"`
-	SkillIDs     []string `json:"skill_ids" yaml:"skill_ids"`
+	Name          string         `json:"name" yaml:"name"`
+	Harness       string         `json:"harness" yaml:"harness"`
+	Model         string         `json:"model" yaml:"model"`
+	BYOKProvider  *string        `json:"byok_provider" yaml:"byok_provider"`
+	SystemPrompt  *string        `json:"system_prompt" yaml:"system_prompt"`
+	Network       Network        `json:"network" yaml:"network"`
+	Packages      Packages       `json:"packages" yaml:"packages"`
+	SkillIDs      []string       `json:"skill_ids" yaml:"skill_ids"`
+	SkillVersions map[string]int `json:"skill_versions,omitempty" yaml:"skill_versions"`
 }
 
 type Packages struct {
@@ -54,9 +55,10 @@ type HarnessModel struct {
 	ID string `json:"id"`
 }
 
-// Each skill upload has its own immutable ID. Cloud hashes the normalized ZIP.
+// A skill ID is stable across revisions. Cloud hashes the normalized ZIP.
 type Skill struct {
 	ID        string `json:"id"`
+	Version   int    `json:"version"`
 	Name      string `json:"name"`
 	SHA256    string `json:"sha256"`
 	FileCount int    `json:"file_count"`
@@ -162,6 +164,24 @@ func (c *Client) ListSkills(ctx context.Context) ([]Skill, error) {
 func (c *Client) CreateSkill(ctx context.Context, archive []byte) (*Skill, error) {
 	var out Skill
 	if err := c.send(ctx, http.MethodPost, "/v1/skills", "application/zip", archive, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) UpdateSkill(ctx context.Context, id string, archive []byte, version int) (*Skill, error) {
+	var out Skill
+	path := fmt.Sprintf("/v1/skills/%s?expected_version=%d", url.PathEscape(id), version)
+	if err := c.send(ctx, http.MethodPut, path, "application/zip", archive, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) GetSkillVersion(ctx context.Context, id string, version int) (*Skill, error) {
+	var out Skill
+	path := fmt.Sprintf("/v1/skills/%s/versions/%d", url.PathEscape(id), version)
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

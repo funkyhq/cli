@@ -9,8 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -18,8 +17,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// SkillsDir is the folder, relative to the project root, that holds
-// skills: one folder per skill, each with a SKILL.md.
+// SkillsDir is the default location for bare skill names.
 const SkillsDir = "skills"
 
 // SkillFile is the file every skill folder has at its top level.
@@ -37,11 +35,11 @@ const (
 	MaxSkillFiles       = 256
 )
 
-// Skill is one skills/<name>/ folder, packed the way the API takes it.
+// Skill is a folder with SKILL.md at its root, packed for upload.
 type Skill struct {
 	// Name is the folder's name, and the name its SKILL.md gives.
 	Name string
-	// Dir is the path the skill was read from.
+	// Dir is the slash-separated project-relative path.
 	Dir string
 	// The local ZIP hash stays independent of Cloud's normalized ZIP.
 	Archive   []byte
@@ -50,50 +48,29 @@ type Skill struct {
 	SizeBytes int
 }
 
-// LoadSkills reads every folder directly under root/skills, sorted by
-// name. A project without a skills folder has no skills. Files beside
-// the skill folders, and folders whose name starts with a dot, are not
-// skills and are skipped. A symlink is refused rather than skipped, so
-// a skill that is linked in from elsewhere does not silently go missing.
-func LoadSkills(root string) ([]Skill, error) {
-	dir := filepath.Join(root, SkillsDir)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// os.ReadDir sorts by name.
-	var skills []Skill
-	for _, e := range entries {
-		if e.Type()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%s is a symlink: a skill is a real folder under %s",
-				filepath.Join(dir, e.Name()), SkillsDir)
-		}
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		skill, err := loadSkill(filepath.Join(dir, e.Name()), e.Name())
-		if err != nil {
-			return nil, err
-		}
-		skills = append(skills, skill)
-	}
-	return skills, nil
+// ValidSkillName checks the folder name used in both discovery and the lockfile.
+func ValidSkillName(name string) bool {
+	return name != "synced" && len(name) <= maxSkillName && skillNameRE.MatchString(name)
 }
 
-func loadSkill(dir, name string) (Skill, error) {
-	if name == "synced" || len(name) > maxSkillName || !skillNameRE.MatchString(name) {
+func loadSkill(root fs.FS, dir string) (Skill, error) {
+	name := path.Base(dir)
+	if !ValidSkillName(name) {
 		return Skill{}, fmt.Errorf(
 			"%s: a skill's folder name must be 1-64 characters: lowercase letters, digits and single hyphens (synced is reserved)", dir)
 	}
-	skillFile := filepath.Join(dir, SkillFile)
-	raw, err := os.ReadFile(skillFile)
-	if errors.Is(err, os.ErrNotExist) {
+	skillFile := path.Join(dir, SkillFile)
+	info, err := fs.Lstat(root, skillFile)
+	if errors.Is(err, fs.ErrNotExist) {
 		return Skill{}, fmt.Errorf("%s: no %s; every skill folder needs one", dir, SkillFile)
 	}
+	if err != nil {
+		return Skill{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Skill{}, fmt.Errorf("%s must be a regular file", skillFile)
+	}
+	raw, err := fs.ReadFile(root, skillFile)
 	if err != nil {
 		return Skill{}, err
 	}
@@ -106,7 +83,7 @@ func loadSkill(dir, name string) (Skill, error) {
 		return Skill{}, fmt.Errorf("%s: name %q must match the folder's name, %q", skillFile, declared, name)
 	}
 	skill := Skill{Name: name, Dir: dir}
-	err = skill.pack()
+	err = skill.pack(root)
 	if err != nil {
 		return Skill{}, err
 	}
@@ -171,14 +148,26 @@ func isNull(n *yaml.Node) bool {
 }
 
 // ZIP Store plus fixed permissions gives the same bytes on every checkout.
-func (s *Skill) pack() error {
+func (s *Skill) pack(root fs.FS) error {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	err := filepath.WalkDir(s.Dir, func(path string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, s.Dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || d.Name() == ".DS_Store" {
+		if path != s.Dir && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if path != s.Dir {
+				switch d.Name() {
+				case "node_modules", "vendor", "__pycache__", "venv", "dist", "build":
+					return fs.SkipDir
+				}
+			}
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -191,11 +180,8 @@ func (s *Skill) pack() error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("%s is not a plain file", path)
 		}
-		rel, err := filepath.Rel(s.Dir, path)
-		if err != nil {
-			return err
-		}
-		header := &zip.FileHeader{Name: filepath.ToSlash(rel), Method: zip.Store}
+		rel := strings.TrimPrefix(path, s.Dir+"/")
+		header := &zip.FileHeader{Name: rel, Method: zip.Store}
 		header.SetMode(0644)
 		if info.Mode()&0111 != 0 {
 			header.SetMode(0755)
@@ -208,7 +194,7 @@ func (s *Skill) pack() error {
 		if err != nil {
 			return err
 		}
-		src, err := os.Open(path)
+		src, err := root.Open(path)
 		if err != nil {
 			return err
 		}

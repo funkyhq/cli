@@ -1,0 +1,66 @@
+name: Apply Funky agents and skills
+
+on:
+  push:
+    paths-ignore:
+      - 'funky-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: funky-apply
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install Funky CLI
+        run: go install github.com/funkyhq/cli/cmd/funky@VERSION
+
+      # Pick up the latest files and the previous run's lockfile after waiting.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Upload changes
+        id: apply
+        env:
+          FUNKY_API_KEY: ${{ secrets.FUNKY_API_KEY }}
+        shell: bash
+        run: |
+          : "${FUNKY_API_KEY:?Set the FUNKY_API_KEY Actions secret}"
+          # Keep field values, including prompts, out of the job log.
+          funky apply --yes . | sed '/^      /d'
+
+      # Even a failed apply can have created resources. Only replace the
+      # lockfile we started with, allowing unrelated pushes during the run.
+      - name: Commit updated funky-lock.json
+        id: save
+        if: always() && steps.apply.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          [[ -f funky-lock.json && ! -L funky-lock.json ]] || exit 0
+          previous=()
+          if sha=$(git rev-parse --verify --quiet HEAD:funky-lock.json); then
+            git diff --quiet HEAD -- funky-lock.json && exit 0
+            previous=(-f "sha=$sha")
+          fi
+          base64 < funky-lock.json | tr -d '\n' | gh api --silent --method PUT \
+            "repos/$GITHUB_REPOSITORY/contents/funky-lock.json" \
+            -f "branch=$GITHUB_REF_NAME" -f 'message=Update funky-lock.json' \
+            "${previous[@]}" -F content=@-
+      - name: Save lockfile for recovery if the commit failed
+        if: always() && steps.save.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: funky-lock-${{ github.run_attempt }}
+          path: funky-lock.json

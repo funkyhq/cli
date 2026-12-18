@@ -69,7 +69,8 @@ func unpack(t *testing.T, archive []byte) []entry {
 }
 
 func TestLoadSkillsWithoutSkillsDir(t *testing.T) {
-	skills, err := LoadSkills(t.TempDir())
+	files, err := Load(t.TempDir(), []string{"."}, nil)
+	skills := files.Skills
 	if err != nil || skills != nil {
 		t.Fatalf("LoadSkills = %v, %v; want no skills, no error", skills, err)
 	}
@@ -82,6 +83,12 @@ func TestLoadSkills(t *testing.T) {
 	writeSkillFile(t, root, "weekly-report/references/format.md", "# Format\n", 0o644)
 	writeSkillFile(t, root, "weekly-report/.DS_Store", "finder", 0o644)
 	writeSkillFile(t, root, "weekly-report/references/.DS_Store", "finder", 0o644)
+	for _, file := range []string{
+		".env", ".private/secret", "scripts/.key", "scripts/.cache/info",
+		"node_modules/lib/src", "vendor/lib", "scripts/__pycache__/a", "venv/bin/x", "build/x", "dist/x",
+	} {
+		writeSkillFile(t, root, "weekly-report/"+file, "excluded", 0o644)
+	}
 	writeSkillFile(t, root, "audit/SKILL.md", skillMD("audit"), 0o644)
 	// Neither is a skill: a file beside the folders, a dot folder.
 	writeSkillFile(t, root, "README.md", "about these skills", 0o644)
@@ -91,7 +98,8 @@ func TestLoadSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	skills, err := LoadSkills(root)
+	files, err := Load(root, []string{"."}, nil)
+	skills := files.Skills
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +107,7 @@ func TestLoadSkills(t *testing.T) {
 		t.Fatalf("skills = %+v; want audit then weekly-report", skills)
 	}
 	report := skills[1]
-	if want := filepath.Join(root, SkillsDir, "weekly-report"); report.Dir != want {
+	if want := "skills/weekly-report"; report.Dir != want {
 		t.Errorf("Dir = %s; want %s", report.Dir, want)
 	}
 	sum := sha256.Sum256(report.Archive)
@@ -128,7 +136,8 @@ func TestSkillDigest(t *testing.T) {
 		if edit != nil {
 			edit(root)
 		}
-		skills, err := LoadSkills(root)
+		files, err := Load(root, []string{"."}, nil)
+		skills := files.Skills
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,6 +159,8 @@ func TestSkillDigest(t *testing.T) {
 				}
 			}
 			writeSkillFile(t, root, "report/.DS_Store", "finder", 0o644)
+			writeSkillFile(t, root, "report/.env", "ignored", 0o644)
+			writeSkillFile(t, root, "report/docs/.local/notes", "ignored", 0o644)
 		})
 		if got != base {
 			t.Errorf("digest changed: %s, was %s", got, base)
@@ -201,18 +212,6 @@ func TestLoadSkillsErrors(t *testing.T) {
 				writeSkillFile(t, root, name+"/SKILL.md", skillMD(name), 0o644)
 			},
 			want: "1-64 characters",
-		},
-		"no SKILL.md": {
-			setup: func(t *testing.T, root string) {
-				writeSkillFile(t, root, "report/notes.md", "hi", 0o644)
-			},
-			want: "no SKILL.md",
-		},
-		"SKILL.md one folder down": {
-			setup: func(t *testing.T, root string) {
-				writeSkillFile(t, root, "report/report/SKILL.md", skillMD("report"), 0o644)
-			},
-			want: "no SKILL.md",
 		},
 		"no frontmatter": {
 			setup: func(t *testing.T, root string) {
@@ -323,7 +322,7 @@ func TestLoadSkillsErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			tc.setup(t, root)
-			_, err := LoadSkills(root)
+			_, err := Load(root, []string{"."}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v; want it to contain %q", err, tc.want)
 			}

@@ -1,6 +1,4 @@
-// Package project reads a funky project directory: the agents/ folder
-// `funky init` creates, holding one agent config per YAML file, and the
-// skills/ folder beside it, holding one folder per skill.
+// Package project discovers and validates local agent files and skill bundles.
 package project
 
 import (
@@ -9,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -20,14 +19,15 @@ import (
 	"github.com/funkyhq/cli/internal/funky"
 )
 
-// AgentsDir is the folder, relative to the project root, that holds agent files.
+// AgentsDir is the conventional agent folder created by init.
 const AgentsDir = "agents"
 
 // An agent's path binds it to an ID in the lockfile. Name is a display name.
 type Agent struct {
 	funky.AgentSpec `yaml:",inline"`
-	File            string   `yaml:"-"`
-	Skills          []string `yaml:"skills"`
+	File            string `yaml:"-"`
+	// Skills holds project-relative folder paths after references are resolved.
+	Skills []string `yaml:"skills"`
 	// An omitted provider preserves the billing choice on the same harness.
 	InheritProvider bool `yaml:"-"`
 }
@@ -52,73 +52,51 @@ func Init(root string) (bool, error) {
 	return true, nil
 }
 
-// LoadAgents reads every *.yaml and *.yml file directly under
-// root/agents, sorted by file name.
-func LoadAgents(root string) ([]Agent, error) {
-	dir := filepath.Join(root, AgentsDir)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no %s directory in %s; run `funky init` first", AgentsDir, root)
-	}
-	if err != nil {
-		return nil, err
-	}
-	var agents []Agent
-
-	for _, e := range entries {
-		ext := filepath.Ext(e.Name())
-		if e.IsDir() || (ext != ".yaml" && ext != ".yml") {
-			continue
-		}
-		path := filepath.Join(dir, e.Name())
-		if !utf8.ValidString(e.Name()) || strings.ContainsAny(e.Name(), "\r\n\t\x1b") {
-			return nil, fmt.Errorf("invalid agent filename %q", e.Name())
-		}
-		agent, err := loadAgent(path, strings.TrimSuffix(e.Name(), ext))
-		if err != nil {
-			return nil, err
-		}
-		agents = append(agents, agent)
-	}
-	return agents, nil
-}
-
-func loadAgent(path, defaultName string) (Agent, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Agent{}, err
-	}
+func parseAgent(file string, raw []byte) (Agent, error) {
 	var a Agent
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&a); err != nil {
 		if errors.Is(err, io.EOF) {
-			return Agent{}, fmt.Errorf("%s: file is empty", path)
+			return Agent{}, fmt.Errorf("%s: file is empty", file)
 		}
-		return Agent{}, fmt.Errorf("%s: %w", path, err)
+		return Agent{}, fmt.Errorf("%s: %w", file, err)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
-		return Agent{}, fmt.Errorf("%s: expected exactly one YAML document", path)
+		return Agent{}, fmt.Errorf("%s: expected exactly one YAML document", file)
 	}
 	// Null has a different meaning from omission for the billing provider.
 	var fields map[string]yaml.Node
 	if err := yaml.Unmarshal(raw, &fields); err != nil {
-		return Agent{}, fmt.Errorf("%s: %w", path, err)
+		return Agent{}, fmt.Errorf("%s: %w", file, err)
 	}
 	if prompt, ok := fields["system_prompt"]; ok && prompt.ShortTag() != "!!str" && prompt.ShortTag() != "!!null" {
-		return Agent{}, fmt.Errorf("%s: system_prompt must be text or null", path)
+		return Agent{}, fmt.Errorf("%s: system_prompt must be text or null", file)
+	}
+	// The YAML decoder silently truncates floats when decoding into int.
+	// Reject fractional pins before they can select the wrong revision.
+	if versions, ok := fields["skill_versions"]; ok {
+		var values map[string]yaml.Node
+		if err := versions.Decode(&values); err != nil {
+			return Agent{}, fmt.Errorf("%s: skill_versions: %w", file, err)
+		}
+		for id, value := range values {
+			if value.ShortTag() != "!!int" {
+				return Agent{}, fmt.Errorf("%s: skill_versions: %s must be an integer", file, id)
+			}
+		}
 	}
 	_, set := fields["byok_provider"]
 	a.InheritProvider = !set
-	a.File = filepath.ToSlash(filepath.Join(AgentsDir, filepath.Base(path)))
+	a.File = file
 	if _, set := fields["name"]; !set {
-		a.Name = defaultName
+		a.Name = strings.TrimSuffix(path.Base(file), path.Ext(file))
 	}
 	if _, set := fields["network"]; !set {
 		a.Network = funky.Network{Type: "limited", AllowedHosts: &[]string{}}
 	}
 	if err := a.normalize(); err != nil {
-		return Agent{}, fmt.Errorf("%s: %w", path, err)
+		return Agent{}, fmt.Errorf("%s: %w", file, err)
 	}
 	return a, nil
 }
@@ -198,9 +176,17 @@ func (a *Agent) normalize() error {
 			return fmt.Errorf("invalid or duplicate skill_ids entry %q", id)
 		}
 	}
+	for id, version := range a.SkillVersions {
+		if !slices.Contains(a.SkillIDs, id) {
+			return fmt.Errorf("skill_versions: %q must also appear in skill_ids", id)
+		}
+		if version < 1 || version > 2147483647 {
+			return fmt.Errorf("skill_versions: %s must be a positive 32-bit integer", id)
+		}
+	}
 	for i, skill := range a.Skills {
-		if len(skill) > maxSkillName || !skillNameRE.MatchString(skill) || skill == "synced" {
-			return fmt.Errorf("skills: %q is not a skill's name; use folder names in skills/", skill)
+		if !strings.ContainsAny(skill, "/*?[{") && !ValidSkillName(skill) {
+			return fmt.Errorf("skills: %q is not a skill's name or relative path", skill)
 		}
 		if slices.Contains(a.Skills[:i], skill) {
 			return fmt.Errorf("skills: %q is listed twice", skill)
