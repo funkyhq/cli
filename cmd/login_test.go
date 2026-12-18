@@ -68,7 +68,7 @@ func TestApplyUsesApprovedCloudProject(t *testing.T) {
 	s.Console = console.URL
 	s.Project.Name = "Previous name"
 	save()
-	if out, err := runApply(t, "", "--dry-run"); err != nil || !strings.Contains(out, "Acme / Production") || minted.Load() != 1 {
+	if out, err := runApply(t, "", "--dry-run", "."); err != nil || !strings.Contains(out, "Acme / Production") || minted.Load() != 1 {
 		t.Fatalf("plan %s, err %v, tokens %d", out, err, minted.Load())
 	}
 	s.Project.ID = "different"

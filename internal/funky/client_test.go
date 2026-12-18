@@ -43,7 +43,7 @@ func serve(t *testing.T, handler func(r request) (status int, body string)) (*Cl
 // Not text, and not valid JSON or UTF-8: an upload must arrive as it was sent.
 var archive = []byte{0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, '"', '\n', 0x00}
 
-const reportV1 = `{"id":"sk-1","name":"report","sha256":"abc123"}`
+const reportV1 = `{"id":"sk-1","version":1,"name":"report","sha256":"abc123"}`
 
 func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	client, seen := serve(t, func(request) (int, string) { return 201, reportV1 })
@@ -52,7 +52,7 @@ func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Skill{ID: "sk-1", Name: "report", SHA256: "abc123"}
+	want := Skill{ID: "sk-1", Version: 1, Name: "report", SHA256: "abc123"}
 	if *skill != want {
 		t.Errorf("skill = %+v; want %+v", *skill, want)
 	}
@@ -65,6 +65,29 @@ func TestCreateSkillUploadsTheArchiveAsTheBody(t *testing.T) {
 	}
 	if got.ContentType != "application/zip" || got.Auth != "Bearer test-key" {
 		t.Errorf("Content-Type = %q, Authorization = %q", got.ContentType, got.Auth)
+	}
+}
+
+func TestSkillRevisions(t *testing.T) {
+	client, seen := serve(t, func(r request) (int, string) {
+		switch {
+		case r.Method == "PUT" && r.Path == "/v1/skills/sk-1" && r.Query == "expected_version=1":
+			if !bytes.Equal(r.Body, archive) || r.ContentType != "application/zip" {
+				t.Error("revision must send the ZIP as the request body")
+			}
+			return 200, `{"id":"sk-1","version":2,"name":"report"}`
+		case r.Method == "GET" && r.Path == "/v1/skills/sk-1/versions/1":
+			return 200, reportV1
+		}
+		return 404, ""
+	})
+	s, err := client.UpdateSkill(t.Context(), "sk-1", archive, 1)
+	if err != nil || s.ID != "sk-1" || s.Version != 2 {
+		t.Fatal(s, err)
+	}
+	s, err = client.GetSkillVersion(t.Context(), "sk-1", 1)
+	if err != nil || s.Version != 1 || len(*seen) != 2 {
+		t.Fatal(s, err)
 	}
 }
 

@@ -20,13 +20,14 @@ import (
 var rootCmd = &cobra.Command{
 	Use:   "funky",
 	Short: "Manage Funky agents as code",
-	Long: `Describe agents in agents/*.yaml and keep their skills in skills/.
+	Long: `Describe agents in YAML and keep each skill in a folder with SKILL.md.
 Commit funky-lock.json to share the same Cloud IDs with your team.
 
-  funky login             sign in and select a Cloud project
-  funky init              create the agents/ folder
-  funky apply --dry-run   preview changes
-  funky apply             review and apply changes
+  funky login               sign in and select a Cloud project
+  funky init                create the agents/ folder
+  funky init --ci           set up automatic uploads with GitHub Actions
+  funky apply --dry-run .   preview all changes
+  funky apply .             review and apply all changes
 
 For CI, set FUNKY_API_KEY to a project key from https://console.funky.dev.
 It takes precedence over a saved login.`,

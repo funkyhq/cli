@@ -11,6 +11,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/funkyhq/cli/internal/project"
 )
 
 const DefaultLockFile = "funky-lock.json"
@@ -39,7 +41,7 @@ type Lock struct {
 	projectVerified bool
 }
 
-func ReadLock(path string, origin Origin) (*Lock, error) {
+func ReadLock(path string) (*Lock, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("--lock-file must be a file path")
 	}
@@ -48,7 +50,7 @@ func ReadLock(path string, origin Origin) (*Lock, error) {
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &Lock{Version: 1, Origin: origin, Resources: map[string]Resource{}, path: path}, nil
+		return &Lock{Version: 1, Resources: map[string]Resource{}, path: path}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -62,10 +64,6 @@ func ReadLock(path string, origin Origin) (*Lock, error) {
 	if !json.Valid(raw) || l.Version != 1 || l.Resources == nil || l.Origin.BaseURL == "" {
 		return nil, fmt.Errorf("%s: invalid or unsupported lockfile", path)
 	}
-	if l.Origin.BaseURL != origin.BaseURL || different(l.Origin.ProjectID, origin.ProjectID) || different(l.Origin.OrganizationID, origin.OrganizationID) {
-		return nil, fmt.Errorf("%s belongs to a different API, organization or project; select the original project or use --lock-file", path)
-	}
-	l.projectVerified = origin.ProjectID != "" && origin.ProjectID == l.Origin.ProjectID
 	ids := map[string]string{}
 	for file, r := range l.Resources {
 		if !r.valid(file) {
@@ -79,17 +77,48 @@ func ReadLock(path string, origin Origin) (*Lock, error) {
 	return l, nil
 }
 
+// Bind checks the destination after the files have been validated locally.
+func (l *Lock) Bind(origin Origin) error {
+	if l.original == nil {
+		l.Origin = origin
+	}
+	if l.Origin.BaseURL != origin.BaseURL || different(l.Origin.ProjectID, origin.ProjectID) || different(l.Origin.OrganizationID, origin.OrganizationID) {
+		return fmt.Errorf("%s belongs to a different API, organization or project; select the original project or use --lock-file", l.path)
+	}
+	l.projectVerified = origin.ProjectID != "" && origin.ProjectID == l.Origin.ProjectID
+	return nil
+}
+
+func (l *Lock) LoadFiles(root string, args []string, additions ...project.Candidate) (project.Files, error) {
+	tracked := make(map[string]string, len(l.Resources))
+	for key, resource := range l.Resources {
+		tracked[strings.TrimPrefix(key, "./")] = resource.Kind
+	}
+	for _, candidate := range additions {
+		tracked[candidate.Path] = candidate.Kind
+	}
+	files, err := project.Load(root, args, tracked)
+	for _, file := range files.Missing {
+		if _, ok := l.Resources["./"+file]; !ok {
+			return project.Files{}, fmt.Errorf("%s disappeared during discovery; run apply again", file)
+		}
+	}
+	return files, err
+}
+
 func (r Resource) valid(file string) bool {
 	hash, err := hex.DecodeString(r.Hash)
-	if err != nil || len(hash) != sha256.Size || "./"+path.Clean(file) != file || strings.ContainsAny(r.ID, "/\\") {
+	if err != nil || len(hash) != sha256.Size || !strings.HasPrefix(file, "./") ||
+		!project.ValidPath(file[2:]) || strings.ContainsAny(r.ID, "/\\") {
 		return false
 	}
 	switch r.Kind {
 	case "agent":
-		return path.Dir(file) == "agents" && (path.Ext(file) == ".yaml" || path.Ext(file) == ".yml") &&
+		return (path.Ext(file) == ".yaml" || path.Ext(file) == ".yml") &&
 			strings.HasPrefix(r.ID, "agent_") && r.Version > 0
 	case "skill":
-		return path.Dir(file) == "skills" && strings.HasPrefix(r.ID, "skill_") && r.Version == 0
+		// Pre-versioning lockfiles omit the version. Cloud migrated those IDs to v1.
+		return project.ValidSkillName(path.Base(file)) && strings.HasPrefix(r.ID, "skill_") && r.Version >= 0
 	}
 	return false
 }

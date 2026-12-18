@@ -42,10 +42,10 @@ func TestInitRefusesFileNamedAgents(t *testing.T) {
 	}
 }
 
-func TestLoadAgentsWithoutInit(t *testing.T) {
-	_, err := LoadAgents(t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "funky init") {
-		t.Fatalf("err = %v; want a hint to run funky init", err)
+func TestDiscoveryWithoutInit(t *testing.T) {
+	files, err := Load(t.TempDir(), []string{"."}, nil)
+	if err != nil || len(files.Agents) != 0 || len(files.Skills) != 0 {
+		t.Fatal(files, err)
 	}
 }
 
@@ -56,7 +56,8 @@ func TestLoadAgents(t *testing.T) {
 	writeAgent(t, root, "a.yaml", "name: alpha\n"+minimal)
 	writeAgent(t, root, "notes.md", "ignored")
 
-	agents, err := LoadAgents(root)
+	files, err := Load(root, []string{"."}, nil)
+	agents := files.Agents
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,8 @@ network: {type: limited, allowed_hosts: [GitHub.com, api.github.com, github.com]
 packages: {pip: [Foo_Bar, foo-bar, a], npm: [express, express]}
 `)
 	writeAgent(t, root, "b.yml", minimal+"name: Code reviewer\nsystem_prompt: '   '\nbyok_provider: null\n")
-	agents, err := LoadAgents(root)
+	files, err := Load(root, []string{"."}, nil)
+	agents := files.Agents
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +115,7 @@ func TestLoadAgentsErrors(t *testing.T) {
 		"nul in prompt":    {map[string]string{"a.yaml": minimal + "system_prompt: \"a\\0b\"\n"}, "without NUL"},
 		"empty file":       {map[string]string{"a.yaml": ""}, "empty"},
 		"multiple docs":    {map[string]string{"a.yaml": minimal + "---\n" + minimal}, "one YAML document"},
-		"skill not a name": {map[string]string{"a.yaml": minimal + "skills: [skills/report]\n"}, `"skills/report" is not a skill's name`},
+		"skill not a name": {map[string]string{"a.yaml": minimal + "skills: [Report_Name]\n"}, `"Report_Name" is not a skill's name`},
 		"skill too long":   {map[string]string{"a.yaml": minimal + "skills: [" + strings.Repeat("a", 65) + "]\n"}, "is not a skill's name"},
 		"skill twice":      {map[string]string{"a.yaml": minimal + "skills: [report, audit, report]\n"}, `"report" is listed twice`},
 		"skill by id":      {map[string]string{"a.yaml": minimal + "skills: [{skillId: abc}]\n"}, "cannot unmarshal !!map into string"},
@@ -126,7 +128,7 @@ func TestLoadAgentsErrors(t *testing.T) {
 			for f, body := range tc.files {
 				writeAgent(t, root, f, body)
 			}
-			_, err := LoadAgents(root)
+			_, err := Load(root, []string{"."}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v; want it to mention %q", err, tc.want)
 			}
@@ -137,14 +139,17 @@ func TestLoadAgentsErrors(t *testing.T) {
 func TestLoadAgentsSkills(t *testing.T) {
 	root := t.TempDir()
 	Init(root)
+	writeSkillFile(t, root, "pr-summary/SKILL.md", skillMD("pr-summary"), 0644)
+	writeSkillFile(t, root, "audit/SKILL.md", skillMD("audit"), 0644)
 	writeAgent(t, root, "a.yaml", minimal+"skills: [pr-summary, audit]\n")
 	writeAgent(t, root, "b.yaml", minimal)
 
-	agents, err := LoadAgents(root)
+	files, err := Load(root, []string{"."}, nil)
+	agents := files.Agents
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(agents[0].Skills, ","); got != "pr-summary,audit" {
+	if got := strings.Join(agents[0].Skills, ","); got != "skills/pr-summary,skills/audit" {
 		t.Errorf("skills = %s; want them as written, pr-summary,audit", got)
 	}
 	if len(agents[1].Skills) != 0 {

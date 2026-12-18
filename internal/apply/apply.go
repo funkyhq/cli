@@ -22,7 +22,9 @@ type API interface {
 	UpdateAgentConfig(context.Context, string, funky.AgentSpec, int) (*funky.AgentConfig, error)
 	ArchiveAgentConfig(context.Context, string) error
 	ListSkills(context.Context) ([]funky.Skill, error)
+	GetSkillVersion(context.Context, string, int) (*funky.Skill, error)
 	CreateSkill(context.Context, []byte) (*funky.Skill, error)
+	UpdateSkill(context.Context, string, []byte, int) (*funky.Skill, error)
 	DeleteSkill(context.Context, string) error
 }
 
@@ -44,14 +46,15 @@ const (
 )
 
 type Change struct {
-	File    string
-	Name    string
-	Action  Action
-	ID      string
-	Version int
-	Diff    []string
-	agent   *project.Agent
-	skill   *project.Skill
+	File     string
+	Name     string
+	Action   Action
+	ID       string
+	Version  int
+	Diff     []string
+	agent    *project.Agent
+	skill    *project.Skill
+	liveHash string
 }
 
 type Plan struct {
@@ -62,8 +65,9 @@ type Plan struct {
 }
 
 // Build compares only IDs already bound to files. Never adopt by display name.
-func Build(ctx context.Context, api API, lock *Lock, agents []project.Agent, skills []project.Skill, opts Options) (*Plan, error) {
+func Build(ctx context.Context, api API, lock *Lock, files project.Files, opts Options) (*Plan, error) {
 	p := &Plan{lock: lock}
+	agents, skills := files.Agents, files.Skills
 	needAgents, needSkills := len(agents) > 0, len(skills) > 0
 	for _, a := range agents {
 		if len(a.SkillIDs) > 0 {
@@ -91,6 +95,9 @@ func Build(ctx context.Context, api API, lock *Lock, agents []project.Agent, ski
 			return nil, fmt.Errorf("listing skills: %w", err)
 		}
 		for _, s := range list {
+			if s.Version < 1 {
+				return nil, fmt.Errorf("Cloud returned no valid version for skill %s", s.ID)
+			}
 			uploads[s.ID] = s
 		}
 	}
@@ -108,10 +115,11 @@ func Build(ctx context.Context, api API, lock *Lock, agents []project.Agent, ski
 	}
 
 	byFolder := map[string]project.Skill{}
+	planned := map[string]Resource{}
 	for i := range skills {
 		s := &skills[i]
-		byFolder[s.Name] = *s
-		p.planSkill(s, uploads, opts.Force)
+		byFolder[s.Dir] = *s
+		planned["./"+s.Dir] = p.planSkill(s, uploads, opts.Force)
 	}
 	var harnesses []funky.Harness
 	if len(agents) > 0 {
@@ -122,7 +130,14 @@ func Build(ctx context.Context, api API, lock *Lock, agents []project.Agent, ski
 		}
 	}
 	for _, a := range agents {
-		ch, err := p.planAgent(a, configs, byFolder, uploads, opts.Force)
+		live := configs[lock.Resources["./"+a.File].ID]
+		if live.ArchivedAt != "" {
+			live = funky.AgentConfig{}
+		}
+		if err := pinSkills(ctx, api, &a, live, byFolder, uploads); err != nil {
+			return nil, fmt.Errorf("%s: %w", a.File, err)
+		}
+		ch, err := p.planAgent(a, live, planned, opts.Force)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", a.File, err)
 		}
@@ -133,24 +148,32 @@ func Build(ctx context.Context, api API, lock *Lock, agents []project.Agent, ski
 		}
 		p.Changes = append(p.Changes, ch)
 	}
-	tracked := maps.Clone(lock.Resources)
-	for _, ch := range p.Changes {
-		delete(tracked, ch.File)
+	missing := make(map[string]Resource, len(files.Missing))
+	for _, file := range files.Missing {
+		missing["./"+file] = lock.Resources["./"+file]
 	}
-	p.planMissing(tracked, configs, uploads, opts)
+	p.planMissing(missing, configs, uploads, opts)
 	return p, nil
 }
 
-// Pruning happens last. Sorted paths put agents before skills so that
-// references are removed before the corresponding uploads are deleted.
+// Only agents being applied or archived can release their references.
+// Unselected agents still protect their skill uploads, even if tracked.
 func (p *Plan) planMissing(missing map[string]Resource, configs map[string]funky.AgentConfig, uploads map[string]funky.Skill, opts Options) {
 	// An unmanaged agent or an explicit skill_ids pin can still use an
 	// upload after its local folder disappears. Catch these before writing.
 	usedBy := map[string]string{}
 	if opts.Prune {
 		managed := map[string]bool{}
-		for _, r := range p.lock.Resources {
+		for _, r := range missing {
 			managed[r.ID] = true
+		}
+		for _, ch := range p.Changes {
+			if ch.agent != nil {
+				managed[ch.ID] = true
+				for _, id := range ch.agent.SkillIDs {
+					usedBy[id] = ch.File
+				}
+			}
 		}
 		for _, id := range slices.Sorted(maps.Keys(configs)) {
 			a := configs[id]
@@ -160,15 +183,13 @@ func (p *Plan) planMissing(missing map[string]Resource, configs map[string]funky
 				}
 			}
 		}
-		for _, ch := range p.Changes {
-			if ch.agent != nil {
-				for _, id := range ch.agent.SkillIDs {
-					usedBy[id] = ch.File
-				}
-			}
-		}
 	}
-	for _, file := range slices.Sorted(maps.Keys(missing)) {
+	// Arbitrary paths don't sort agents before skills. Archive first.
+	paths := slices.Sorted(maps.Keys(missing))
+	slices.SortStableFunc(paths, func(a, b string) int {
+		return strings.Compare(missing[a].Kind, missing[b].Kind)
+	})
+	for _, file := range paths {
 		r := missing[file]
 		if !opts.Prune {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%s is missing; leaving %s in Cloud", file, r.ID))
@@ -184,8 +205,11 @@ func (p *Plan) planMissing(missing map[string]Resource, configs map[string]funky
 				ch.Diff = []string{"permanently archive this agent and disconnect Linear"}
 			}
 		} else if upload, ok := uploads[r.ID]; ok {
-			ch.Action, ch.Name = Delete, upload.Name
-			ch.Diff = []string{"permanently delete this skill upload"}
+			ch.Action, ch.Name, ch.Version = Delete, upload.Name, upload.Version
+			ch.Diff = []string{"permanently delete this skill and all its versions"}
+			if previous := max(1, r.Version); previous != upload.Version {
+				p.drift(file, fmt.Sprintf("%s changed in Cloud (v%d → v%d)", r.ID, previous, upload.Version), opts.Force)
+			}
 			if agent, ok := usedBy[r.ID]; ok {
 				p.Conflicts = append(p.Conflicts, fmt.Sprintf("remove %s from %s before deleting the skill", r.ID, agent))
 			}
@@ -230,30 +254,26 @@ func (p *Plan) drift(file, why string, force bool) {
 	}
 }
 
-func (p *Plan) planAgent(a project.Agent, configs map[string]funky.AgentConfig, folders map[string]project.Skill, uploads map[string]funky.Skill, force bool) (Change, error) {
+func (p *Plan) planAgent(a project.Agent, live funky.AgentConfig, planned map[string]Resource, force bool) (Change, error) {
 	ch := Change{File: "./" + a.File, Name: a.Name, Action: Create, agent: &a}
 	saved, tracked := p.lock.Resources[ch.File]
-	live, found := configs[saved.ID]
-	if tracked && (!found || live.ArchivedAt != "") {
+	found := live.ID != ""
+	if tracked && !found {
 		p.drift(ch.File, saved.ID+" is missing or archived; applying would create a replacement", force)
-		found = false
 	}
 	if found && a.InheritProvider && live.Harness == a.Harness {
 		a.BYOKProvider = live.BYOKProvider
 	}
-	// A placeholder describes each pending upload in the preview. Only real
-	// IDs go into the request, once all uploads succeeded.
-	ids, err := p.skillIDs(a, folders, uploads)
+	preview, err := resolveSkills(&a, planned)
 	if err != nil {
 		return ch, err
 	}
-	preview := a.AgentSpec
-	preview.SkillIDs = ids
 	if !tracked || !found {
 		ch.Diff = diff(nil, preview)
 		return ch, nil
 	}
 	ch.ID, ch.Version = live.ID, live.Version
+	ch.liveHash = specHash(live.AgentSpec)
 	ch.Diff = diff(&live.AgentSpec, preview)
 	switch {
 	case len(ch.Diff) > 0:
@@ -280,7 +300,7 @@ func diff(old *funky.AgentSpec, want funky.AgentSpec) []string {
 	for _, field := range slices.Sorted(maps.Keys(after)) {
 		from, to := before[field], after[field]
 		if old == nil {
-			if string(to) != "null" && string(to) != "[]" {
+			if string(to) != "null" && string(to) != "[]" && string(to) != "{}" {
 				changes = append(changes, fmt.Sprintf("%s: %s", field, to))
 			}
 		} else if string(from) != string(to) {
@@ -297,6 +317,9 @@ func fields(spec *funky.AgentSpec) map[string]json.RawMessage {
 	_ = enc.Encode(spec)
 	var out map[string]json.RawMessage
 	_ = json.Unmarshal(buf.Bytes(), &out)
+	if spec != nil && len(spec.SkillVersions) == 0 {
+		out["skill_versions"] = json.RawMessage("{}")
+	}
 	return out
 }
 
@@ -322,14 +345,14 @@ func (p *Plan) Execute(ctx context.Context, api API, done func(Change)) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		r, err := p.executeChange(ctx, api, ch)
+		r, err := p.executeChange(ctx, api, &ch)
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", ch.Action, ch.File, err)
 		}
 		if r == nil {
 			delete(p.lock.Resources, ch.File)
 		} else {
-			if !r.valid(ch.File) || r.Kind == "agent" && ch.ID != "" && r.ID != ch.ID {
+			if !r.valid(ch.File) || ch.ID != "" && r.ID != ch.ID {
 				return fmt.Errorf("%s: Cloud returned an invalid %s ID or version; check the project before retrying", ch.File, r.Kind)
 			}
 			ch.ID, ch.Version = r.ID, r.Version
@@ -359,38 +382,41 @@ func archive(ctx context.Context, api API, ch Change) error {
 }
 
 // A nil resource on success removes the binding from the lockfile.
-func (p *Plan) executeChange(ctx context.Context, api API, ch Change) (*Resource, error) {
+func (p *Plan) executeChange(ctx context.Context, api API, ch *Change) (*Resource, error) {
 	switch ch.Action {
 	case Archive:
-		return nil, archive(ctx, api, ch)
+		return nil, archive(ctx, api, *ch)
 	case Delete:
-		return nil, api.DeleteSkill(ctx, ch.ID)
+		// There is no conditional DELETE. Recheck before deleting every version.
+		list, err := api.ListSkills(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range list {
+			if s.ID == ch.ID && s.Version == ch.Version {
+				return nil, api.DeleteSkill(ctx, ch.ID)
+			}
+		}
+		return nil, fmt.Errorf("%s changed since the plan; run apply again", ch.ID)
 	case Forget:
 		return nil, nil
 	}
 	if ch.skill != nil {
-		s, err := api.CreateSkill(ctx, ch.skill.Archive)
-		if err != nil {
-			return nil, err
-		}
-		return &Resource{Kind: "skill", ID: s.ID, Hash: ch.skill.Digest}, nil
+		return publishSkill(ctx, api, *ch)
 	}
-	spec := ch.agent.AgentSpec
-	spec.SkillIDs = slices.Clone(spec.SkillIDs)
-	for _, name := range ch.agent.Skills {
-		id := p.lock.Resources[skillPath(name)].ID
-		if id == "" {
-			return nil, fmt.Errorf("missing upload for skill %s", name)
-		}
-		spec.SkillIDs = append(spec.SkillIDs, id)
+	spec, err := resolveSkills(ch.agent, p.lock.Resources)
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(spec.SkillIDs)
 	r := &Resource{Kind: "agent", ID: ch.ID, Version: ch.Version, Hash: specHash(spec)}
+	if ch.Action == Update && r.Hash == ch.liveHash {
+		// Cloud deduplicated the skill. There is no new version to attach.
+		ch.Action = Refresh
+	}
 	if ch.Action == Refresh {
 		return r, nil
 	}
 	var cfg *funky.AgentConfig
-	var err error
 	if ch.Action == Create {
 		cfg, err = api.CreateAgentConfig(ctx, spec)
 	} else {

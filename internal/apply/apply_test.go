@@ -11,17 +11,17 @@ import (
 	"testing"
 
 	"github.com/funkyhq/cli/internal/funky"
-	"github.com/funkyhq/cli/internal/project"
 )
 
 // cloud only accepts full replacements with a matching expected version.
-// There are no name lookups and every skill upload gets a new ID.
+// There are no name lookups. Revisions keep the existing skill ID.
 type cloud struct {
 	agents       []funky.AgentConfig
 	skills       []funky.Skill
 	writes       []string
 	fail         string
 	disconnected bool
+	deduplicate  bool
 }
 
 func (c *cloud) ListAgentConfigs(context.Context) ([]funky.AgentConfig, error) { return c.agents, nil }
@@ -57,10 +57,37 @@ func (c *cloud) UpdateAgentConfig(ctx context.Context, id string, a funky.AgentS
 	return nil, errors.New("no such agent")
 }
 func (c *cloud) CreateSkill(ctx context.Context, raw []byte) (*funky.Skill, error) {
-	skill := funky.Skill{ID: fmt.Sprintf("skill_%032d", len(c.skills)+1), Name: "report", SHA256: "normalized-by-server"}
+	skill := funky.Skill{ID: fmt.Sprintf("skill_%032d", len(c.skills)+1), Version: 1, Name: "report", SHA256: "normalized-by-server"}
 	c.skills = append(c.skills, skill)
 	c.writes = append(c.writes, skill.ID)
 	return &skill, nil
+}
+func (c *cloud) GetSkillVersion(ctx context.Context, id string, version int) (*funky.Skill, error) {
+	for _, s := range c.skills {
+		if s.ID == id && version > 0 && version <= s.Version {
+			s.Version, s.FileCount, s.SizeBytes = version, 1, 100
+			return &s, nil
+		}
+	}
+	return nil, errors.New("no such skill revision")
+}
+
+func (c *cloud) UpdateSkill(ctx context.Context, id string, raw []byte, v int) (*funky.Skill, error) {
+	for i, s := range c.skills {
+		if s.ID != id {
+			continue
+		}
+		if s.Version != v {
+			return nil, &funky.APIError{Status: 409, Code: "skill_version_conflict", Message: "review again"}
+		}
+		if !c.deduplicate {
+			s.Version++
+			c.skills[i] = s
+			c.writes = append(c.writes, id)
+		}
+		return &s, nil
+	}
+	return nil, errors.New("no such skill")
 }
 
 func (c *cloud) ArchiveAgentConfig(ctx context.Context, id string) error {
@@ -110,23 +137,28 @@ var origin = Origin{BaseURL: "https://api.test", OrganizationID: "org", ProjectI
 
 func lockFor(t *testing.T, root string) *Lock {
 	t.Helper()
-	l, err := ReadLock(filepath.Join(root, DefaultLockFile), origin)
+	l, err := ReadLock(filepath.Join(root, DefaultLockFile))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Bind(origin); err != nil {
 		t.Fatal(err)
 	}
 	return l
 }
 func (c *cloud) plan(t *testing.T, root string, force bool) (*Plan, error) {
 	t.Helper()
-	a, err := project.LoadAgents(root)
+	return c.selectPlan(t, root, Options{Force: force}, ".")
+}
+
+func (c *cloud) selectPlan(t *testing.T, root string, opts Options, paths ...string) (*Plan, error) {
+	t.Helper()
+	lock := lockFor(t, root)
+	files, err := lock.LoadFiles(root, paths)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	s, err := project.LoadSkills(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Build(t.Context(), c, lockFor(t, root), a, s, Options{Force: force})
+	return Build(t.Context(), c, lock, files, opts)
 }
 
 func (c *cloud) run(t *testing.T, root string, force bool, want ...Action) *Plan {
@@ -313,10 +345,15 @@ func TestPruneOnlyRemovedBindingsAndCheckVersionAgain(t *testing.T) {
 	c.run(t, root, false, Create, Create)
 	c.agents = append(c.agents, funky.AgentConfig{ID: "agent_other", Version: 1, AgentSpec: funky.AgentSpec{Name: "a"}})
 	c.writes = nil
+	for _, file := range []string{"agents/a.yaml", "skills/report"} {
+		if err := os.RemoveAll(filepath.Join(root, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	plan := func(opts Options) *Plan {
 		t.Helper()
-		p, err := Build(t.Context(), c, lockFor(t, root), nil, nil, opts)
+		p, err := c.selectPlan(t, root, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -353,11 +390,10 @@ func TestPruneRefusesSkillStillListedByID(t *testing.T) {
 	write(t, root, folder, manifest)
 	c.run(t, root, false, Create, Create)
 	write(t, root, "agents/a.yaml", basic+"skill_ids: ["+c.skills[0].ID+"]\n")
-	a, err := project.LoadAgents(root)
-	if err != nil {
+	if err := os.RemoveAll(filepath.Join(root, "skills/report")); err != nil {
 		t.Fatal(err)
 	}
-	p, err := Build(t.Context(), c, lockFor(t, root), a, nil, Options{Force: true, Prune: true})
+	p, err := c.selectPlan(t, root, Options{Force: true, Prune: true})
 	if err != nil || len(p.Conflicts) != 1 || p.Execute(t.Context(), c, func(Change) {}) == nil {
 		t.Fatal(p, err)
 	}
@@ -367,7 +403,10 @@ func TestPruneRefusesSkillStillListedByID(t *testing.T) {
 	external := c.agents[0]
 	external.ID = "agent_console"
 	c.agents = append(c.agents, external)
-	p, err = Build(t.Context(), c, lockFor(t, root), nil, nil, Options{Prune: true})
+	if err := os.Remove(filepath.Join(root, "agents/a.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	p, err = c.selectPlan(t, root, Options{Prune: true})
 	if err != nil || len(p.Conflicts) != 1 || !strings.Contains(p.Conflicts[0], external.ID) || p.Execute(t.Context(), c, func(Change) {}) == nil {
 		t.Fatal(p, err)
 	}
