@@ -73,6 +73,11 @@ func parseAgent(file string, raw []byte) (Agent, error) {
 	if prompt, ok := fields["system_prompt"]; ok && prompt.ShortTag() != "!!str" && prompt.ShortTag() != "!!null" {
 		return Agent{}, fmt.Errorf("%s: system_prompt must be text or null", file)
 	}
+	// The decoder skips null list entries. Never turn [null] into a request
+	// to clear the agent's default vaults.
+	if ids, ok := fields["vault_ids"]; ok && (ids.Kind != yaml.SequenceNode || len(ids.Content) != len(a.VaultIDs)) {
+		return Agent{}, fmt.Errorf("%s: vault_ids must be a list of vault IDs, use [] to clear", file)
+	}
 	// The YAML decoder silently truncates floats when decoding into int.
 	// Reject fractional pins before they can select the wrong revision.
 	if versions, ok := fields["skill_versions"]; ok {
@@ -107,6 +112,7 @@ var (
 	pipSeparator = regexp.MustCompile("[-_.]+")
 	npmPackage   = regexp.MustCompile("^((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(@[0-9]+[.][0-9]+[.][0-9]+(?:-[a-zA-Z0-9.-]+)?)?$")
 	skillID      = regexp.MustCompile("^skill_[a-z0-9]{32}$")
+	vaultID      = regexp.MustCompile("^vlt_[a-zA-Z0-9_-]{1,60}$")
 )
 
 // Match Cloud's canonical form so equivalent lists don't cause updates.
@@ -163,6 +169,15 @@ func (a *Agent) normalize() error {
 	}
 	if a.Packages.NPM, err = packages("npm", a.Packages.NPM, npmPackage); err != nil {
 		return err
+	}
+	if len(a.VaultIDs) > 50 {
+		return errors.New("vault_ids supports up to 50 vaults")
+	}
+	slices.Sort(a.VaultIDs)
+	for i, id := range a.VaultIDs {
+		if !vaultID.MatchString(id) || i > 0 && a.VaultIDs[i-1] == id {
+			return fmt.Errorf("invalid or duplicate vault_ids entry %q", id)
+		}
 	}
 	if len(a.SkillIDs)+len(a.Skills) > 32 {
 		return errors.New("at most 32 skills per agent")

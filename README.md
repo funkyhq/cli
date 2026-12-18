@@ -115,6 +115,7 @@ name: Code reviewer
 harness: claude-code
 model: claude-haiku-5-5
 byok_provider: anthropic
+vault_ids: [vlt_team, vlt_github]
 system_prompt: |
   Review API changes for backward compatibility.
 network:
@@ -133,6 +134,7 @@ Updates replace the entire configuration. Review the plan for fields that will b
 | `name` | Defaults to the filename without its extension. Display names may repeat. |
 | `system_prompt` | Extra instructions for new sessions, up to 16,384 UTF-8 bytes including whitespace. Omit it, set it to `null`, or leave it blank to clear it. |
 | `byok_provider` | `anthropic` selects the project's Anthropic key for Claude Code. `null` selects a subscription. Omitting the field preserves the current choice on the same harness and defaults to a subscription on creation or a harness change. |
+| `vault_ids` | Up to 50 distinct project vault IDs to use by default in new sessions. Omit to keep the current vaults on update or start with none on creation. Set `vault_ids: []` to clear them. Order doesn't matter. |
 | `network` | Defaults to `{type: limited, allowed_hosts: []}`, allowing only the harness's own endpoints. List DNS names for extra HTTPS access, or use `{type: unrestricted}`. |
 | `packages` | Lists of public `pip` and `npm` names or exact versions. Both default to empty lists. |
 | `skills` and `skill_ids` | Local [skill references](#skills) and existing Cloud skill IDs. Omitting both detaches all skills. |
@@ -207,8 +209,11 @@ The workflow installs a pinned CLI and serializes runs. It commits only the upda
 recover the lockfile from the run's `funky-lock-*` artifact and reconcile it with the
 branch **before retrying**.
 
-**Current limitation.** Keep agents with default vaults or Funky credit billing out of
-automatic updates. A full replacement can clear those vaults or switch billing to a subscription.
+Check the pinned CLI version before applying agents with default vaults. CLI v0.3.1
+rejects `vault_ids` in YAML and can clear default vaults on update.
+
+**Current limitation.** Keep agents with Funky credit billing out of automatic updates.
+A full replacement can switch billing to a subscription.
 
 ### Other CI systems
 

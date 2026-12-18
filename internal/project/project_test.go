@@ -1,6 +1,7 @@
 package project
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +97,28 @@ packages: {pip: [Foo_Bar, foo-bar, a], npm: [express, express]}
 	}
 	if strings.Join(*a.Network.AllowedHosts, ",") != "api.github.com,github.com" || strings.Join(a.Packages.Pip, ",") != "a,foo-bar" || len(a.Packages.NPM) != 1 {
 		t.Fatal(a)
+	}
+}
+
+func TestVaultIDs(t *testing.T) {
+	parse := func(value string) (Agent, error) {
+		return parseAgent("a.yaml", []byte(minimal+"vault_ids: "+value+"\n"))
+	}
+	ids := []string{"vlt_" + strings.Repeat("A", 60)}
+	for i := 1; i <= 50; i++ {
+		ids = append(ids, fmt.Sprintf("vlt_Team-%d", i))
+	}
+	if a, err := parse("[" + strings.Join(ids[:50], ", ") + "]"); err != nil || len(a.VaultIDs) != 50 {
+		t.Fatal(a.VaultIDs, err)
+	}
+	for _, value := range []string{
+		"null", "[null]", "[vlt_a, null]", "[vlt_]", "[vault_abc]", "[vlt_a.b]",
+		"[vlt_" + strings.Repeat("x", 61) + "]", "[vlt_a, vlt_b, vlt_a]",
+		"[" + strings.Join(ids, ", ") + "]",
+	} {
+		if _, err := parse(value); err == nil || !strings.Contains(err.Error(), "vault_ids") {
+			t.Errorf("vault_ids: %s, expected validation error, got %v", value, err)
+		}
 	}
 }
 

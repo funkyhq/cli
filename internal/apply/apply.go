@@ -264,6 +264,13 @@ func (p *Plan) planAgent(a project.Agent, live funky.AgentConfig, planned map[st
 	if found && a.InheritProvider && live.Harness == a.Harness {
 		a.BYOKProvider = live.BYOKProvider
 	}
+	// Vault order is immaterial. Omitted YAML inherits the live selection,
+	// while an explicit [] clears it even on a full replacement.
+	live.VaultIDs = append([]string{}, live.VaultIDs...)
+	slices.Sort(live.VaultIDs)
+	if a.VaultIDs == nil {
+		a.VaultIDs = live.VaultIDs
+	}
 	preview, err := resolveSkills(&a, planned)
 	if err != nil {
 		return ch, err
@@ -324,6 +331,10 @@ func fields(spec *funky.AgentSpec) map[string]json.RawMessage {
 }
 
 func specHash(spec funky.AgentSpec) string {
+	// Keep pre-vault lockfile hashes stable for agents without vaults.
+	if len(spec.VaultIDs) == 0 {
+		spec.VaultIDs = nil
+	}
 	data, _ := json.Marshal(spec)
 	return digest(data)
 }

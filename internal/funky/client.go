@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// AgentSpec contains the complete set of writable fields. A replacement must
+// AgentSpec contains the fields managed by apply. A replacement must
 // include empty lists and explicit nulls to clear previously set values.
 type AgentSpec struct {
 	Name          string         `json:"name" yaml:"name"`
@@ -24,6 +24,7 @@ type AgentSpec struct {
 	Packages      Packages       `json:"packages" yaml:"packages"`
 	SkillIDs      []string       `json:"skill_ids" yaml:"skill_ids"`
 	SkillVersions map[string]int `json:"skill_versions,omitempty" yaml:"skill_versions"`
+	VaultIDs      []string       `json:"vault_ids,omitzero" yaml:"vault_ids"`
 }
 
 type Packages struct {

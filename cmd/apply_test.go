@@ -79,11 +79,13 @@ func TestApplyWithProjectKey(t *testing.T) {
 				t.Error(err)
 			}
 			if r.Method == "POST" {
-				if cfg.SystemPrompt == nil || *cfg.SystemPrompt != prompt || body["expected_version"] != nil {
+				if cfg.SystemPrompt == nil || *cfg.SystemPrompt != prompt ||
+					body["expected_version"] != nil || string(body["vault_ids"]) != "[]" {
 					t.Errorf("unexpected creation %s", buf)
 				}
 			} else {
-				if string(body["system_prompt"]) != "null" || string(body["expected_version"]) != "2" {
+				if string(body["system_prompt"]) != "null" || string(body["expected_version"]) != "2" ||
+					string(body["vault_ids"]) != `["vlt_team"]` {
 					t.Errorf("unexpected replacement %s", buf)
 				}
 				cfg.Version = 3
@@ -124,6 +126,7 @@ func TestApplyWithProjectKey(t *testing.T) {
 	}
 	external := *live.Load()
 	external.Version++
+	external.VaultIDs = []string{"vlt_team"}
 	live.Store(&external)
 	if out, err := run("", "--dry-run"); err != nil || !strings.Contains(out, "refresh") || strings.Contains(out, "Conflict") {
 		t.Fatal(out, err)
