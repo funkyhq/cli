@@ -337,6 +337,39 @@ func TestValidateHarnessAndPreserveBilling(t *testing.T) {
 	}
 }
 
+func TestAgentVaultIDs(t *testing.T) {
+	root := t.TempDir()
+	c := &cloud{}
+	const path = "agents/a.yaml"
+	write(t, root, path, basic+"vault_ids: [vlt_b, vlt_A-1]\n")
+	p := c.run(t, root, false, Create)
+	if !slices.Contains(p.Changes[0].Diff, `vault_ids: ["vlt_A-1","vlt_b"]`) {
+		t.Fatal(p.Changes[0].Diff)
+	}
+	// Neither the YAML order nor the order returned by Cloud matters.
+	write(t, root, path, basic+"vault_ids: [vlt_A-1, vlt_b]\n")
+	slices.Reverse(c.agents[0].VaultIDs)
+	c.run(t, root, false, Unchanged)
+
+	write(t, root, path, basic+"vault_ids: [vlt_c]\n")
+	p = c.run(t, root, false, Update)
+	if !slices.Equal(p.Changes[0].Diff, []string{`vault_ids: ["vlt_A-1","vlt_b"] → ["vlt_c"]`}) {
+		t.Fatal(p.Changes[0].Diff)
+	}
+	write(t, root, path, basic)
+	c.run(t, root, false, Unchanged)
+	write(t, root, path, basic+"vault_ids: []\n")
+	p = c.run(t, root, false, Update)
+	if !slices.Equal(p.Changes[0].Diff, []string{`vault_ids: ["vlt_c"] → []`}) {
+		t.Fatal(p.Changes[0].Diff)
+	}
+	if ids := c.agents[0].VaultIDs; ids == nil || len(ids) != 0 {
+		t.Fatalf("expected an empty list, got %#v", ids)
+	}
+	write(t, root, path, basic)
+	c.run(t, root, false, Unchanged)
+}
+
 func TestPruneOnlyRemovedBindingsAndCheckVersionAgain(t *testing.T) {
 	root := t.TempDir()
 	c := &cloud{}
